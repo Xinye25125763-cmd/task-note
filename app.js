@@ -664,7 +664,7 @@ function renderDashboard() {
         <div class="stat-icon">${ICONS.pin}</div>
         <div class="stat-value">${totalPending}</div>
         <div class="stat-label">待办总数</div>
-        ${totalPending === 0 ? '<div class="stat-trend">🎉 清空！</div>' : totalPending <= 3 ? '<div class="stat-trend">就差一点</div>' : ''}
+        ${totalPending > 0 && totalPending <= 3 ? '<div class="stat-trend">就差一点</div>' : ''}
       </div>
     </div>
     <div class="stat-card" data-theme="emerald">
