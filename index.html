@@ -120,12 +120,12 @@
           </button>
           <button class="todo-sidebar-item" data-filter="week" onclick="switchTodoFilter('week')">
             <span class="sidebar-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg></span>
-            最近 7 天
+            未来 7 天
             <span class="sidebar-count" id="filter-count-week">0</span>
           </button>
           <button class="todo-sidebar-item" data-filter="inbox" onclick="switchTodoFilter('inbox')">
             <span class="sidebar-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 002 2h16a2 2 0 002-2v-6l-3.45-6.89A2 2 0 0016.76 4H7.24a2 2 0 00-1.79 1.11z"/></svg></span>
-            收集箱
+            无优先级
             <span class="sidebar-count" id="filter-count-inbox">0</span>
           </button>
           <button class="todo-sidebar-item" data-filter="done" onclick="switchTodoFilter('done')">
@@ -141,7 +141,7 @@
           </div>
           <div class="todo-input-area">
             <div class="todo-input-wrap">
-              <input type="text" id="todo-input" placeholder="添加新的待办事项…" onkeydown="if(event.key==='Enter')addTodo()" aria-label="新增待办事项">
+              <input type="text" id="todo-input" placeholder="添加新的待办事项…" onkeydown="if(isSubmitEnter(event))addTodo()" aria-label="新增待办事项">
               <button class="todo-date-btn" id="todo-date-btn" onclick="toggleDatePicker(event)" title="选择日期" aria-label="选择日期">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><text x="12" y="18" text-anchor="middle" font-size="8" font-weight="700" fill="currentColor" stroke="none" id="date-btn-day"></text></svg>
               </button>
@@ -354,7 +354,7 @@
         <!-- Right: Editor -->
         <div class="kb-editor-panel">
           <div class="kb-editor-header">
-            <input type="text" id="kb-title" placeholder="笔记标题" oninput="saveCurrentNote()" aria-label="笔记标题">
+            <input type="text" id="kb-title" placeholder="笔记标题" oninput="onNoteInput()" aria-label="笔记标题">
             <div class="header-actions">
               <button onclick="togglePin()" id="kb-pin-btn" title="置顶" aria-label="置顶"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 1 1 0 001-1V4a1 1 0 00-1-1H8a1 1 0 00-1 1v1a1 1 0 001 1 1 1 0 011 1z"/></svg></button>
               <button onclick="toggleStar()" id="kb-star-btn" title="收藏" aria-label="收藏"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
@@ -383,7 +383,7 @@
           <!-- Editor Body with split mode -->
           <div class="kb-editor-body">
             <div class="kb-editor-write">
-              <textarea id="kb-content" placeholder="在这里写下你的知识、想法、笔记...&#10;&#10;支持 Markdown 语法：&#10;# 标题  **加粗**  *斜体*  `代码`&#10;- 列表  > 引用  --- 分割线&#10;```代码块```" oninput="saveCurrentNote(); updatePreview()" aria-label="笔记内容"></textarea>
+              <textarea id="kb-content" placeholder="在这里写下你的知识、想法、笔记...&#10;&#10;支持 Markdown 语法：&#10;# 标题  **加粗**  *斜体*  `代码`&#10;- 列表  1. 有序列表  > 引用  --- 分割线&#10;```代码块```" oninput="onNoteInput()" aria-label="笔记内容"></textarea>
             </div>
             <div class="kb-editor-preview" id="kb-preview" aria-label="预览"></div>
           </div>
@@ -391,7 +391,7 @@
           <div class="kb-footer">
             <div class="kb-footer-left">
               <div class="kb-tags" id="kb-tags"></div>
-              <input type="text" id="kb-tag-input" placeholder="+ 标签" style="border:1px solid var(--border);border-radius:6px;padding:3px 10px;font-size:11px;width:80px;" onkeydown="if(event.key==='Enter'){addTagToNote(this.value);this.value='';}" aria-label="添加标签">
+              <input type="text" id="kb-tag-input" placeholder="+ 标签" style="border:1px solid var(--border);border-radius:6px;padding:3px 10px;font-size:11px;width:80px;" onkeydown="if(isSubmitEnter(event)){addTagToNote(this.value);this.value='';}" aria-label="添加标签">
             </div>
             <div class="kb-footer-right">
               <span class="kb-footer-info" id="kb-word-count">
@@ -447,6 +447,7 @@
 <!-- Auth Modal -->
 <div class="auth-overlay" id="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title">
   <div class="auth-modal">
+    <button type="button" class="auth-close" onclick="hideAuthModal()" aria-label="关闭登录弹窗">×</button>
     <h2 id="auth-title">登录</h2>
     <p class="auth-subtitle" id="auth-subtitle">登录后数据将在所有设备间同步</p>
     <div class="auth-tabs" role="tablist">

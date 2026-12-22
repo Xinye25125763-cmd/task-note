@@ -50,10 +50,24 @@ try {
 //  DATA LAYER
 // ================================================================
 const STORAGE_KEY = 'tasknote_data';
-const DATA_VERSION = 2; // Increment when schema changes; migration runs on load
+const DATA_VERSION = 3; // v3: 热力图改为由 todos 实时派生
 
 function getDefaultData() {
-  return { version: DATA_VERSION, todos: [], okrs: [], notes: [], categories: [], heatmap: {}, nextId: 1 };
+  return { version: DATA_VERSION, todos: [], okrs: [], notes: [], categories: [], nextId: 1 };
+}
+
+function calcNextId(d) {
+  let max = 0;
+  const scan = arr => {
+    if (!Array.isArray(arr)) return;
+    arr.forEach(item => {
+      if (!item || typeof item !== 'object') return;
+      if (Number.isFinite(item.id) && item.id > max) max = item.id;
+      if (Array.isArray(item.krs)) scan(item.krs);
+    });
+  };
+  scan(d.todos); scan(d.okrs); scan(d.notes); scan(d.categories);
+  return max + 1;
 }
 
 /**
@@ -61,17 +75,26 @@ function getDefaultData() {
  * Each case upgrades from version N to N+1.
  */
 function migrateData(d) {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return getDefaultData();
   const v = d.version || 1;
+
+  // 防御损坏或缺字段的导入文件/旧云端数据
+  if (!Array.isArray(d.todos)) d.todos = [];
+  if (!Array.isArray(d.okrs)) d.okrs = [];
+  if (!Array.isArray(d.notes)) d.notes = [];
+  if (!Array.isArray(d.categories)) d.categories = [];
 
   // v1 → v2: add flag to todos, ensure note fields, add categories
   if (v < 2) {
-    if (!d.categories) d.categories = [];
     d.notes.forEach(n => {
+      if (!n || typeof n !== 'object') return;
       if (n.pinned === undefined) n.pinned = false;
       if (n.starred === undefined) n.starred = false;
       if (n.categoryId === undefined) n.categoryId = null;
+      if (!Array.isArray(n.tags)) n.tags = [];
     });
     d.todos.forEach(t => {
+      if (!t || typeof t !== 'object') return;
       if (t.flag === undefined) {
         if (t.urgent && t.important) t.flag = 1;
         else if (t.urgent || t.important) t.flag = 2;
@@ -82,8 +105,37 @@ function migrateData(d) {
     });
   }
 
-  // Future migrations: if (v < 3) { ... }
+  // v2 → v3: 移除独立热力图计数器，历史值由 todos 重新派生，避免新旧口径混算
+  if (v < 3) {
+    delete d.heatmap;
+  }
 
+  // 统一补齐关键字段，避免导入/旧云端数据缺字段导致渲染报错
+  d.todos.forEach(t => {
+    if (!t || typeof t !== 'object') return;
+    if (typeof t.text !== 'string') t.text = String(t.text ?? '');
+    if (typeof t.date !== 'string' || !t.date) t.date = today();
+    if (!Number.isFinite(t.id)) t.id = 0; // 无效 id 会被下方 nextId 修正后重新分配前仍可显示
+    t.flag = t.flag || 4;
+    t.done = !!t.done;
+  });
+  d.notes.forEach(n => {
+    if (!n || typeof n !== 'object') return;
+    if (typeof n.title !== 'string') n.title = '无标题笔记';
+    if (typeof n.content !== 'string') n.content = '';
+    if (!Array.isArray(n.tags)) n.tags = [];
+    if (!n.updatedAt) n.updatedAt = n.createdAt || new Date().toISOString();
+    if (!n.createdAt) n.createdAt = n.updatedAt;
+  });
+
+  // 保证 nextId 不会与已有记录冲突（导入的旧备份可能缺失或偏小）
+  const nextByData = calcNextId(d);
+  let nextId = Math.max(Number.isFinite(d.nextId) ? d.nextId : 1, nextByData);
+  // 修正缺失/非法 id，避免同一文件里重复 id 导致操作错乱
+  const seen = new Set();
+  const fixId = item => { if (!item || typeof item !== 'object') return; if (!Number.isFinite(item.id) || item.id <= 0 || seen.has(item.id)) { item.id = nextId++; } seen.add(item.id); };
+  d.todos.forEach(fixId); d.okrs.forEach(fixId); d.notes.forEach(fixId); d.categories.forEach(fixId);
+  d.nextId = nextId;
   d.version = DATA_VERSION;
   return d;
 }
@@ -102,37 +154,90 @@ function loadData() {
   return getDefaultData();
 }
 
+function writeLocalNow() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    localStorage.setItem('tasknote_last_save', Date.now().toString());
+    return true;
+  } catch(e) {
+    console.error('Local save failed:', e);
+    if (typeof showToast === 'function') showToast('本地保存失败，请检查浏览器存储空间', 'error', 5000);
+    return false;
+  }
+}
+
+// 只把“尚未落盘的防抖写入”立即执行；没有待写内容时不改动保存时间戳
+function flushLocal() {
+  if (!localSaveTimer) return false;
+  clearTimeout(localSaveTimer);
+  localSaveTimer = null;
+  return writeLocalNow();
+}
+
 function saveData() {
   // Debounce localStorage writes to avoid excessive I/O on every keystroke
   clearTimeout(localSaveTimer);
   localSaveTimer = setTimeout(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      localStorage.setItem('tasknote_last_save', Date.now().toString());
-    } catch(e) {
-      console.error('Local save failed:', e);
-      if (typeof showToast === 'function') showToast('本地保存失败，请检查浏览器存储空间', 'error', 5000);
-    }
+    localSaveTimer = null;
+    writeLocalNow();
   }, 300);
 
-  // Debounce cloud sync
-  if (currentUser && supa) {
-    clearTimeout(saveTimer);
-    showSyncIndicator(true);
-    saveTimer = setTimeout(async () => {
-      try {
-        await supa.from('user_data').upsert({
-          user_id: currentUser.id,
-          data: data,
-          updated_at: new Date().toISOString()
-        });
-        showSyncIndicator(false);
-      } catch(e) {
-        console.warn('Cloud save failed:', e);
-        showSyncIndicator(false);
-        showToast('云端同步失败，数据已保存到本地', 'error');
-      }
-    }, 800);
+  // 已登录：标记本地有未同步改动，防抖上传云端
+  if (currentUser && supa) scheduleCloudPush();
+}
+
+async function pushToCloud() {
+  if (!supa || !currentUser) return false;
+  const { error } = await supa.from('user_data').upsert({
+    user_id: currentUser.id,
+    data: data,
+    updated_at: new Date().toISOString()
+  });
+  // supabase-js 查询失败通常是 resolve({ error }) 而不是 reject，必须显式检查
+  if (error) throw error;
+  return true;
+}
+
+let cloudDirty = false;     // 本地有改动尚未确认写入云端
+let syncInFlight = false;   // 云端写入进行中
+let pushQueued = false;     // 写入期间又有新改动
+let authSyncing = false;    // 登录后的合并同步进行中
+
+function scheduleCloudPush(delay = 800) {
+  if (!currentUser || !supa) return;
+  cloudDirty = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    pushCloudNow();
+  }, delay);
+  updateSyncIndicator('syncing');
+}
+
+async function pushCloudNow() {
+  if (!currentUser || !supa) return false;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (authSyncing) { scheduleCloudPush(300); return false; }
+  if (syncInFlight) { pushQueued = true; return false; }
+  syncInFlight = true;
+  try {
+    await pushToCloud();
+    cloudDirty = false;
+    updateSyncIndicator('synced');
+    return true;
+  } catch(e) {
+    console.warn('Cloud save failed:', e);
+    cloudDirty = true;
+    updateSyncIndicator('error');
+    showToast('云端同步失败，数据已保存到本地', 'error');
+    return false;
+  } finally {
+    syncInFlight = false;
+    if (pushQueued) {
+      pushQueued = false;
+      if (cloudDirty && currentUser) scheduleCloudPush(300);
+    }
   }
 }
 
@@ -143,66 +248,77 @@ function genId() { return data.nextId++; }
 //  AUTH
 // ================================================================
 let authMode = 'login';
-
-async function loadCloudData() {
-  if (!supa || !currentUser) return null;
-  try {
-    const { data: row, error } = await supa.from('user_data')
-      .select('data').eq('user_id', currentUser.id).single();
-    if (error && error.code !== 'PGRST116') throw error;
-    return row ? row.data : null;
-    } catch(e) {
-    console.warn('Cloud load failed:', e);
-    showToast('云端数据加载失败，请检查网络连接', 'error');
-    return null;
-  }
-}
+let authLastFocus = null;
+let lastAuthUserId = null;
 
 async function syncLocalToCloud() {
   if (!supa || !currentUser) return null;
+  // 若有尚未落盘的防抖写入，先同步落盘，保证下面的本地时间戳是最新的
+  flushLocal();
   try {
-    const localData = loadData();
     const { data: row, error } = await supa.from('user_data')
       .select('data, updated_at').eq('user_id', currentUser.id).single();
 
     if (error && error.code !== 'PGRST116') throw error;
 
-    if (!row) {
-      // No cloud data yet — push local
-      await supa.from('user_data').upsert({
-        user_id: currentUser.id,
-        data: localData,
-        updated_at: new Date().toISOString()
-      });
-      return localData;
-    }
-
-    const cloudData = row.data;
-    const cloudTime = new Date(row.updated_at).getTime();
     const localTime = parseInt(localStorage.getItem('tasknote_last_save') || '0', 10);
 
-    // Conflict detection: if cloud is newer than last local save, cloud wins
-    if (cloudTime > localTime && localTime > 0) {
-      showToast('检测到云端有更新的数据，已自动同步', 'info', 4000);
-      return migrateData(cloudData);
+    if (!row || !row.data) {
+      // 云端还没有数据：上传本地
+      await pushToCloud();
+      cloudDirty = false;
+      return { data, source: 'local' };
     }
 
-    return cloudData;
+    const cloudData = migrateData(row.data);
+    const cloudTime = row.updated_at ? new Date(row.updated_at).getTime() : 0;
+    // 查询期间如果用户又有新输入（本地防抖计时器被重新挂起），不能用云端结果覆盖
+    const editedDuringFetch = !!localSaveTimer;
+
+    // 云端更新（或本地从未保存过）：采用云端并立即写回本地，避免刷新后重复覆盖
+    if ((cloudTime > localTime || localTime === 0) && !editedDuringFetch) {
+      data = cloudData;
+      writeLocalNow();
+      cloudDirty = false;
+      return { data, source: 'cloud' };
+    }
+
+    // 本地不早于云端：以本地为准上传
+    await pushToCloud();
+    cloudDirty = false;
+    return { data, source: 'local' };
   } catch(e) {
     console.warn('Sync failed:', e);
+    cloudDirty = true;
     showToast('数据同步失败，请稍后重试', 'error');
     return null;
   }
 }
 
 function showAuthModal() {
+  authLastFocus = document.activeElement;
   document.getElementById('auth-overlay').classList.add('show');
   setTimeout(() => document.getElementById('auth-email').focus(), 100);
 }
 
 function hideAuthModal() {
   document.getElementById('auth-overlay').classList.remove('show');
-  document.getElementById('auth-error').classList.remove('show');
+  clearAuthMessage();
+  if (authLastFocus && typeof authLastFocus.focus === 'function') authLastFocus.focus();
+  authLastFocus = null;
+}
+
+function setAuthMessage(msg, isSuccess = false) {
+  const errEl = document.getElementById('auth-error');
+  errEl.textContent = msg;
+  errEl.classList.toggle('success', isSuccess);
+  errEl.classList.add('show');
+}
+
+function clearAuthMessage() {
+  const errEl = document.getElementById('auth-error');
+  errEl.classList.remove('show', 'success');
+  errEl.textContent = '';
 }
 
 function switchAuthTab(mode) {
@@ -218,26 +334,25 @@ document.getElementById('auth-title').textContent = isLogin ? '登录' : '注册
 document.getElementById('auth-subtitle').textContent = isLogin ? '登录后数据将在所有设备间同步' : '注册新账号，开启云端同步';
 document.getElementById('auth-confirm-field').classList.toggle('open', !isLogin);
 document.getElementById('auth-submit').textContent = isLogin ? '登录' : '注册';
-document.getElementById('auth-error').classList.remove('show');
+clearAuthMessage();
 }
 
 async function handleAuth() {
   const email = document.getElementById('auth-email').value.trim();
   const password = document.getElementById('auth-password').value;
-  const errEl = document.getElementById('auth-error');
   const btn = document.getElementById('auth-submit');
-  
-  if (!email || !password) { errEl.textContent = '请填写邮箱和密码'; errEl.classList.add('show'); return; }
-  if (password.length < 6) { errEl.textContent = '密码至少 6 位'; errEl.classList.add('show'); return; }
-  
+
+  if (!email || !password) { setAuthMessage('请填写邮箱和密码'); return; }
+  if (password.length < 6) { setAuthMessage('密码至少 6 位'); return; }
+
   if (authMode === 'register') {
     const confirm = document.getElementById('auth-confirm').value;
-    if (password !== confirm) { errEl.textContent = '两次密码不一致'; errEl.classList.add('show'); return; }
+    if (password !== confirm) { setAuthMessage('两次密码不一致'); return; }
   }
-  
+
   btn.disabled = true; btn.textContent = '处理中…';
-  errEl.classList.remove('show');
-  
+  clearAuthMessage();
+
   try {
     let result;
     if (authMode === 'login') {
@@ -245,8 +360,7 @@ async function handleAuth() {
     } else {
       result = await supa.auth.signUp({ email, password });
       if (result.data.user && !result.data.session) {
-        errEl.textContent = '注册成功！请检查邮箱验证后登录。';
-        errEl.style.color = 'var(--success)'; errEl.classList.add('show');
+        setAuthMessage('注册成功！请检查邮箱验证后登录。', true);
         btn.disabled = false; btn.textContent = '注册';
         return;
       }
@@ -254,13 +368,16 @@ async function handleAuth() {
     if (result.error) throw result.error;
     hideAuthModal();
   } catch(e) {
-    errEl.textContent = e.message || '操作失败'; errEl.style.color = ''; errEl.classList.add('show');
+    setAuthMessage(e.message || '操作失败');
   }
   btn.disabled = false; btn.textContent = authMode === 'login' ? '登录' : '注册';
 }
 
 async function handleLogout() {
   if (!confirm('确认登出？登出后数据将保存在本地。')) return;
+  flushLocal();
+  // 尽量把最后改动推到云端；失败也不阻塞登出（本地已落盘）
+  if (cloudDirty && currentUser) await pushCloudNow();
   await supa.auth.signOut();
 }
 
@@ -271,12 +388,12 @@ function updateSidebarUser() {
     const name = email.split('@')[0] || '用户';
     const initial = name.charAt(0).toUpperCase();
     el.innerHTML = `
-      <div class="sidebar-user-avatar">${initial}</div>
+      <div class="sidebar-user-avatar">${escHtml(initial)}</div>
       <div class="sidebar-user-info">
-        <div class="sidebar-user-name">${name}</div>
-        <div class="sidebar-user-email">${email}</div>
+        <div class="sidebar-user-name">${escHtml(name)}</div>
+        <div class="sidebar-user-email">${escHtml(email)}</div>
       </div>
-      <button class="btn btn-sm btn-ghost" onclick="handleLogout()" title="登出" style="color:var(--text-tertiary);padding:4px 8px">
+      <button class="btn btn-sm btn-ghost" onclick="handleLogout()" title="登出" aria-label="登出" style="color:var(--text-tertiary);padding:4px 8px">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
       </button>`;
   } else {
@@ -284,41 +401,84 @@ function updateSidebarUser() {
   }
 }
 
-async function onAuthChange(event, session) {
-  const wasLoggedIn = !!currentUser;
-  currentUser = session?.user || null;
-  
-  if (currentUser) {
-    if (!wasLoggedIn) {
-      showToast('登录成功，正在同步数据…', 'info');
-      showSyncIndicator(true);
-      const cloudData = await syncLocalToCloud();
-      if (cloudData) {
-data = migrateData(cloudData);
+// 登录后的合并同步：独立于 auth 回调执行，避免阻塞事件派发；防重入
+async function runAuthSync({ announce = false } = {}) {
+  if (!supa || !currentUser || authSyncing) return;
+  const uid = currentUser.id;
+  authSyncing = true;
+  updateSyncIndicator('syncing');
+  if (announce) showToast('登录成功，正在同步数据…', 'info');
+  try {
+    const result = await syncLocalToCloud();
+    if (!currentUser || currentUser.id !== uid) return; // 同步期间已登出/切换账号
+    if (result) {
+      data = result.data;
+      refreshCurrentPage();
+      if (announce) {
+        showToast(result.source === 'cloud' ? '已同步：已采用云端较新的数据' : '数据同步完成', 'success');
+      }
+    }
+  } finally {
+    authSyncing = false;
+    updateSyncIndicator(!currentUser ? 'idle' : cloudDirty ? 'error' : 'synced');
+  }
 }
-      showSyncIndicator(false);
-      showToast('数据同步完成', 'success');
+
+// 仅负责同步更新用户状态；网络同步放到微/宏任务里执行
+async function onAuthChange(event, session) {
+  const prevUserId = lastAuthUserId;
+  currentUser = session?.user || null;
+  const userId = currentUser ? currentUser.id : null;
+  lastAuthUserId = userId;
+  updateSidebarUser();
+
+  if (!supa) return;
+
+  if (currentUser) {
+    if (userId !== prevUserId) {
+      // INITIAL_SESSION 静默合并，不提示“登录成功”；仅主动登录（SIGNED_IN）提示
+      await runAuthSync({ announce: event === 'SIGNED_IN' });
     }
   } else {
-    if (wasLoggedIn) {
+    updateSyncIndicator('idle');
+    if (prevUserId) {
+      flushLocal();
       data = loadData();
+      refreshCurrentPage();
       showToast('已退出登录', 'info');
     }
   }
-  updateSidebarUser();
-  renderDashboard();
 }
 
-// Close auth modal on overlay click
+// Close auth modal on overlay click / Esc / Tab trap
 document.addEventListener('DOMContentLoaded', () => {
-  document.getElementById('auth-overlay').addEventListener('click', (e) => {
-    if (e.target.id === 'auth-overlay') hideAuthModal();
+  const overlay = document.getElementById('auth-overlay');
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) hideAuthModal();
+  });
+  overlay.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); hideAuthModal(); return; }
+    if (e.key !== 'Tab') return;
+    const focusables = Array.from(overlay.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+    )).filter(el => el.offsetParent !== null && !el.closest('#auth-confirm-field:not(.open)'));
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   });
   document.getElementById('auth-password').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && authMode === 'login') handleAuth();
+    if (e.key === 'Enter' && !e.isComposing && authMode === 'login') handleAuth();
   });
   document.getElementById('auth-confirm').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') handleAuth();
+    if (e.key === 'Enter' && !e.isComposing) handleAuth();
+  });
+  // 同步失败时点击指示器手动重试
+  const syncEl = document.getElementById('sync-indicator');
+  if (syncEl) syncEl.addEventListener('click', () => {
+    if (!currentUser || authSyncing) return;
+    if (cloudDirty || syncEl.classList.contains('error')) runAuthSync({ announce: false });
   });
 });
 
@@ -348,7 +508,10 @@ function showToast(message, type = 'info', duration = 3000) {
     error: '<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
     info: '<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>'
   };
-  toast.innerHTML = `${icons[type] || icons.info}<span>${message}</span>`;
+  toast.innerHTML = icons[type] || icons.info;
+  const msgSpan = document.createElement('span');
+  msgSpan.textContent = message;
+  toast.appendChild(msgSpan);
   container.appendChild(toast);
   requestAnimationFrame(() => { requestAnimationFrame(() => { toast.classList.add('show'); }); });
   setTimeout(() => {
@@ -360,12 +523,19 @@ function showToast(message, type = 'info', duration = 3000) {
 // ================================================================
 //  SYNC INDICATOR
 // ================================================================
-function showSyncIndicator(syncing) {
+function updateSyncIndicator(state) {
   const el = document.getElementById('sync-indicator');
-  if (!currentUser) { el.style.display = 'none'; return; }
+  if (!el) return;
+  if (!currentUser) {
+    el.style.display = 'none';
+    el.classList.remove('syncing', 'error');
+    return;
+  }
   el.style.display = 'inline-flex';
-  el.classList.toggle('syncing', syncing);
-  document.getElementById('sync-text').textContent = syncing ? '同步中…' : '已同步';
+  el.classList.toggle('syncing', state === 'syncing');
+  el.classList.toggle('error', state === 'error');
+  document.getElementById('sync-text').textContent =
+    state === 'syncing' ? '同步中…' : state === 'error' ? '同步失败，点击重试' : '已同步';
 }
 
 // ================================================================
@@ -377,23 +547,24 @@ function formatDate(d) {
 }
 function today() { return formatDate(new Date()); }
 
-function getWeekRange() {
-  const now = new Date(); const day = now.getDay() || 7;
-  const start = new Date(now); start.setDate(now.getDate() - day + 1);
-  const end = new Date(start); end.setDate(start.getDate() + 6);
-  return { start: formatDate(start), end: formatDate(end) };
+// 回车提交时排除输入法合成状态（中文选词回车不应触发提交）
+function isSubmitEnter(e) {
+  return !!e && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229;
 }
-function getMonthRange() {
-  const now = new Date();
-  return { start: formatDate(new Date(now.getFullYear(), now.getMonth(), 1)), end: formatDate(new Date(now.getFullYear(), now.getMonth()+1, 0)) };
-}
-function getYearRange() {
-  const y = new Date().getFullYear();
-  return { start: `${y}-01-01`, end: `${y}-12-31` };
-}
-function isInRange(d, s, e) { return d >= s && d <= e; }
 
-function escHtml(str) { const d = document.createElement('div'); d.textContent = str; return d.innerHTML; }
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function escHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, c => ESC_MAP[c]);
+}
+
+// 热力图单一事实源：由 todos 实时派生，不再维护独立计数器
+function getHeatmapCounts() {
+  const map = {};
+  data.todos.forEach(t => {
+    if (t && t.done && t.date) map[t.date] = (map[t.date] || 0) + 1;
+  });
+  return map;
+}
 
 // ================================================================
 //  NAVIGATION
@@ -434,6 +605,20 @@ if (window.innerWidth <= 768) closeSidebar();
 document.querySelector('.content').scrollTop = 0;
 }
 
+// 数据整体变化（登录合并、登出、同步）后刷新当前可见页面
+function refreshCurrentPage() {
+  const active = document.querySelector('.page.active');
+  const page = active ? active.id.replace('page-', '') : 'dashboard';
+  if (page === 'dashboard') renderDashboard();
+  else if (page === 'todo') renderTodos();
+  else if (page === 'calendar') renderCalendar();
+  else if (page === 'heatmap') renderHeatmap();
+  else if (page === 'okr') renderOkrs();
+  else if (page === 'knowledge') renderNotes();
+  updateBadge();
+  updateSidebarCounts();
+}
+
 // ================================================================
 //  DASHBOARD
 // ================================================================
@@ -443,9 +628,10 @@ function renderDashboard() {
   const doneTodos = todayTodos.filter(t => t.done);
   const totalPending = data.todos.filter(t => !t.done).length;
 
+  const heatCounts = getHeatmapCounts();
   let streak = 0;
   const d = new Date();
-  while(true) { const ds = formatDate(d); if ((data.heatmap[ds]||0) > 0) { streak++; d.setDate(d.getDate()-1); } else break; }
+  while(true) { const ds = formatDate(d); if ((heatCounts[ds]||0) > 0) { streak++; d.setDate(d.getDate()-1); } else break; }
 
   const allDone = doneTodos.length === todayTodos.length && todayTodos.length > 0;
 
@@ -455,9 +641,14 @@ function renderDashboard() {
   const yDone = yTodos.filter(t => t.done).length;
   const todayDoneCount = doneTodos.length;
 
-  document.getElementById('stats-grid').innerHTML = `
+  // 重写卡片前先清理旧卡片的动画循环与观察器，避免泄漏
+  const statsGrid = document.getElementById('stats-grid');
+  statsGrid.querySelectorAll('.stat-card[data-theme]').forEach(card => {
+    if (typeof card._particleCleanup === 'function') card._particleCleanup();
+  });
+  statsGrid.innerHTML = `
     <div class="stat-card" data-theme="${allDone ? 'success' : 'indigo'}">
-      <canvas class="particle-canvas"></canvas>
+      <canvas class="particle-canvas" aria-hidden="true"></canvas>
       <div class="card-glare"></div>
       <div class="stat-content">
         <div class="stat-icon">${allDone ? ICONS.party : ICONS.clipboard}</div>
@@ -467,7 +658,7 @@ function renderDashboard() {
       </div>
     </div>
     <div class="stat-card" data-theme="amber">
-      <canvas class="particle-canvas"></canvas>
+      <canvas class="particle-canvas" aria-hidden="true"></canvas>
       <div class="card-glare"></div>
       <div class="stat-content">
         <div class="stat-icon">${ICONS.pin}</div>
@@ -477,7 +668,7 @@ function renderDashboard() {
       </div>
     </div>
     <div class="stat-card" data-theme="emerald">
-      <canvas class="particle-canvas"></canvas>
+      <canvas class="particle-canvas" aria-hidden="true"></canvas>
       <div class="card-glare"></div>
       <div class="stat-content">
         <div class="stat-icon">${ICONS.zap}</div>
@@ -487,7 +678,7 @@ function renderDashboard() {
       </div>
     </div>
     <div class="stat-card" data-theme="violet">
-      <canvas class="particle-canvas"></canvas>
+      <canvas class="particle-canvas" aria-hidden="true"></canvas>
       <div class="card-glare"></div>
       <div class="stat-content">
         <div class="stat-icon">${ICONS.book}</div>
@@ -542,7 +733,7 @@ function renderDashboard() {
     mh += '<div style="display:flex;flex-direction:column;gap:3px">';
     for (let dd = 0; dd < 7; dd++) {
       const date2 = new Date(end2); date2.setDate(end2.getDate() - w*7 - (6-dd));
-      const ds2 = formatDate(date2); const c2 = data.heatmap[ds2]||0;
+      const ds2 = formatDate(date2); const c2 = heatCounts[ds2] || 0;
       const lv = c2===0?0:c2<=2?1:c2<=4?2:c2<=6?3:4;
       if (date2 > new Date()) mh += '<div style="width:11px;height:11px;border-radius:3px;background:transparent"></div>';
       else mh += `<div style="width:11px;height:11px;border-radius:3px;background:var(--heatmap-${lv})" title="${ds2}: ${c2}"></div>`;
@@ -561,7 +752,14 @@ let currentFlag = 4; // 1=high(red), 2=mid(orange), 3=low(blue), 4=none
 
 const FLAG_COLORS = { 1: '#dc2626', 2: '#f59e0b', 3: '#3b82f6', 4: '#94a3b8' };
 const FLAG_LABELS = { 1: '高', 2: '中', 3: '低', 4: '无' };
-const FILTER_TITLES = { all: '所有', today: '今天', week: '最近 7 天', inbox: '收集箱', done: '已完成' };
+const FILTER_TITLES = { all: '所有', today: '今天', week: '未来 7 天', inbox: '无优先级', done: '已完成' };
+
+// 今天起未来 7 天（含今天），用于“未来 7 天”筛选
+function getUpcomingWeekRange() {
+  const end = new Date();
+  end.setDate(end.getDate() + 6);
+  return { start: today(), end: formatDate(end) };
+}
 
 function switchTodoFilter(filter) {
   currentTodoFilter = filter;
@@ -788,15 +986,8 @@ function addTodo() {
 function toggleTodo(id) {
 const t = data.todos.find(t => t.id === id);
 if (t) {
-  const wasDone = t.done;
   t.done = !t.done;
-  // 热力图基于完成任务计数：完成时 +1，取消完成时 -1
-  const dateKey = t.date || today();
-  if (t.done && !wasDone) {
-    data.heatmap[dateKey] = (data.heatmap[dateKey] || 0) + 1;
-  } else if (!t.done && wasDone) {
-    data.heatmap[dateKey] = Math.max(0, (data.heatmap[dateKey] || 0) - 1);
-  }
+  // 热力图由 todos 派生，无需单独维护计数
   saveData(); renderTodos(); updateBadge();
 }
 }
@@ -808,13 +999,11 @@ function deleteTodo(id) {
 
 function getFilteredTodos() {
   const todayStr = today();
-  const now = new Date();
   switch (currentTodoFilter) {
     case 'today': return data.todos.filter(t => t.date === todayStr && !t.done);
     case 'week': {
-      const d7 = new Date(now); d7.setDate(d7.getDate() + 7);
-      const end = formatDate(d7);
-      return data.todos.filter(t => !t.done && t.date >= todayStr && t.date <= end);
+      const { start, end } = getUpcomingWeekRange();
+      return data.todos.filter(t => !t.done && t.date >= start && t.date <= end);
     }
     case 'inbox': return data.todos.filter(t => !t.done && (!t.flag || t.flag === 4));
     case 'done': return data.todos.filter(t => t.done);
@@ -833,13 +1022,13 @@ function renderTodoItem(t) {
   const todayStr = today();
   const isOverdue = !t.done && t.date < todayStr;
   return `<div class="todo-item ${t.done?'done':''}">
-    <div class="todo-checkbox ${t.done?'checked':''}" onclick="toggleTodo(${t.id})">${t.done?ICONS.check:''}</div>
+    <button type="button" class="todo-checkbox ${t.done?'checked':''}" onclick="toggleTodo(${t.id})" aria-pressed="${t.done ? 'true' : 'false'}" aria-label="${t.done ? '标记为未完成' : '标记为已完成'}">${t.done?ICONS.check:''}</button>
     <span class="todo-text">${escHtml(t.text)}</span>
     <span class="todo-flag-icon">${renderFlagIcon(t.flag)}</span>
     <span class="todo-meta">
-      <span class="todo-date${isOverdue?' overdue':''}">${t.date}</span>
+      <span class="todo-date${isOverdue?' overdue':''}">${escHtml(t.date)}</span>
     </span>
-    <button class="todo-delete" onclick="deleteTodo(${t.id})">×</button>
+    <button class="todo-delete" onclick="deleteTodo(${t.id})" aria-label="删除待办" title="删除">×</button>
   </div>`;
 }
 
@@ -884,13 +1073,11 @@ function renderTodos() {
 
 function updateSidebarCounts() {
   const todayStr = today();
-  const now = new Date();
-  const d7 = new Date(now); d7.setDate(d7.getDate() + 7);
-  const end7 = formatDate(d7);
+  const week = getUpcomingWeekRange();
   const allUndone = data.todos.filter(t => !t.done);
   document.getElementById('filter-count-all').textContent = data.todos.length;
   document.getElementById('filter-count-today').textContent = allUndone.filter(t => t.date === todayStr).length;
-  document.getElementById('filter-count-week').textContent = allUndone.filter(t => t.date >= todayStr && t.date <= end7).length;
+  document.getElementById('filter-count-week').textContent = allUndone.filter(t => t.date >= week.start && t.date <= week.end).length;
   document.getElementById('filter-count-inbox').textContent = allUndone.filter(t => !t.flag || t.flag === 4).length;
   document.getElementById('filter-count-done').textContent = data.todos.filter(t => t.done).length;
 }
@@ -963,9 +1150,16 @@ function renderHeatmap() {
   const mns = ['1月','2月','3月','4月','5月','6月','7月','8月','9月','10月','11月','12月'];
   document.getElementById('heatmap-months').innerHTML = mns.map(m=>`<span>${m}</span>`).join('');
 
-  // Check if year has any data
-  const yearKeys = Object.keys(data.heatmap).filter(k=>k.startsWith(String(heatmapYear)));
-  const hasData = yearKeys.some(k => data.heatmap[k] > 0);
+  const counts = getHeatmapCounts();
+  const yearPrefix = String(heatmapYear) + '-';
+  let total = 0, activeDays = 0, maxDay = 0;
+  Object.keys(counts).forEach(k => {
+    if (!k.startsWith(yearPrefix)) return;
+    const v = counts[k];
+    if (v > 0) { total += v; activeDays++; maxDay = Math.max(maxDay, v); }
+  });
+  const hasData = total > 0;
+
   const grid = document.getElementById('heatmap-grid');
   const jan1 = new Date(heatmapYear,0,1);
   const dec31 = new Date(heatmapYear,11,31);
@@ -977,7 +1171,7 @@ function renderHeatmap() {
   while (d <= dec31 || d.getDay() !== 1) {
     if ((d.getDay()+6)%7 === 0) html += '<div class="heatmap-week">';
     const ds = formatDate(d);
-    const count = data.heatmap[ds]||0;
+    const count = counts[ds] || 0;
     const lv = count===0?0:count<=2?1:count<=4?2:count<=6?3:4;
     if (d.getFullYear()!==heatmapYear || d > now) {
       html += '<div class="heatmap-cell" style="background:transparent;cursor:default"></div>';
@@ -990,18 +1184,32 @@ function renderHeatmap() {
   }
   grid.innerHTML = html;
 
-  let total=0, activeDays=0, maxDay=0, streak=0;
-  Object.keys(data.heatmap).filter(k=>k.startsWith(String(heatmapYear))).forEach(k => {
-    const v = data.heatmap[k]; if (v>0) { total+=v; activeDays++; maxDay=Math.max(maxDay,v); }
-  });
-  const sd = new Date();
-  while(true) { const sds=formatDate(sd); if (sd.getFullYear()!==heatmapYear&&streak>0) break; if ((data.heatmap[sds]||0)>0){streak++;sd.setDate(sd.getDate()-1);}else break; }
+  // 当前年份显示“当前连续”；查看其他年份时改为“该年最长连续”，避免口径错位
+  const isCurrentYear = heatmapYear === now.getFullYear();
+  let currentStreak = 0;
+  let yearBest = 0;
+  if (isCurrentYear) {
+    const sd = new Date();
+    while(true) { const sds=formatDate(sd); if ((counts[sds]||0)>0){currentStreak++;sd.setDate(sd.getDate()-1);}else break; }
+  } else if (heatmapYear < now.getFullYear()) {
+    let run = 0;
+    const cur = new Date(jan1);
+    while (cur <= dec31) {
+      if ((counts[formatDate(cur)]||0) > 0) { run++; if (run > yearBest) yearBest = run; }
+      else run = 0;
+      cur.setDate(cur.getDate()+1);
+    }
+  }
+
+  const streakHtml = isCurrentYear
+    ? `<div class="heatmap-stat"><div class="hstat-value">${currentStreak}</div><div class="hstat-label">当前连续</div></div>`
+    : `<div class="heatmap-stat"><div class="hstat-value">${yearBest}</div><div class="hstat-label">该年最长连续</div></div>`;
 
   let statsHtml = `
     <div class="heatmap-stat"><div class="hstat-value">${total}</div><div class="hstat-label">全年完成</div></div>
     <div class="heatmap-stat"><div class="hstat-value">${activeDays}</div><div class="hstat-label">活跃天数</div></div>
     <div class="heatmap-stat"><div class="hstat-value">${maxDay}</div><div class="hstat-label">单日最高</div></div>
-    <div class="heatmap-stat"><div class="hstat-value">${streak}</div><div class="hstat-label">当前连续</div></div>`;
+    ${streakHtml}`;
   if (!hasData) {
     statsHtml += `<div style="grid-column:1/-1;text-align:center;padding:16px 0 0">
       <p style="font-size:13px;color:var(--text-tertiary);font-weight:500">这一年还没有记录，从完成第一个待办开始点亮你的热力图吧</p>
@@ -1094,7 +1302,7 @@ function renderOkrs() {
         </div>`;
       }).join('')}</div>
       <div class="okr-add-kr">
-        <input type="text" id="kr-input-${o.id}" placeholder="添加关键结果 (KR)..." onkeydown="if(event.key==='Enter')addKr(${o.id})">
+        <input type="text" id="kr-input-${o.id}" placeholder="添加关键结果 (KR)..." onkeydown="if(isSubmitEnter(event))addKr(${o.id})">
         <button class="btn btn-sm btn-secondary" onclick="addKr(${o.id})">+ KR</button>
       </div>
     </div>`;
@@ -1108,6 +1316,9 @@ let currentNoteId = null;
 let currentCategoryId = null; // null = all notes
 let kbSortMode = 'updated'; // 'updated' | 'created' | 'title'
 let kbPreviewVisible = false;
+let kbSearchQuery = ''; // 搜索关键字：状态化，重绘列表后仍生效
+let noteUiTimer = null;      // 笔记列表/预览重绘防抖
+let notePendingTs = false;   // 是否有待提交的 updatedAt 变更
 
 // --- Category Management ---
 function showAddCategory() {
@@ -1116,14 +1327,32 @@ function showAddCategory() {
   const inp = document.createElement('input');
   inp.className = 'kb-cat-input'; inp.placeholder = '输入分类名称，回车确认';
   inp.onkeydown = function(e) {
-    if (e.key === 'Enter') { const name = this.value.trim(); if (name) { data.categories.push({ id: genId(), name, parentId: currentCategoryId, expanded: true }); saveData(); } this.remove(); renderCategoryTree(); }
+    if (isSubmitEnter(e)) {
+      const name = this.value.trim();
+      if (name) {
+        // 虚拟分类（收藏/未分类/搜索）下新建时作为顶级分类
+        const parentId = typeof currentCategoryId === 'number' ? currentCategoryId : null;
+        data.categories.push({ id: genId(), name, parentId, expanded: true });
+        saveData();
+      }
+      this.remove(); renderCategoryTree();
+    }
     if (e.key === 'Escape') this.remove();
   };
   body.appendChild(inp); inp.focus();
 }
 
+function updateKbListTitle() {
+  const el = document.getElementById('kb-list-title');
+  if (!el) return;
+  if (currentCategoryId === '__starred__') el.textContent = '收藏笔记';
+  else if (currentCategoryId === '__uncat__') el.textContent = '未分类';
+  else if (typeof currentCategoryId === 'number') el.textContent = data.categories.find(c => c.id === currentCategoryId)?.name || '全部笔记';
+  else el.textContent = '全部笔记';
+}
+
 function deleteCategory(catId, e) {
-  e.stopPropagation();
+  if (e) { e.stopPropagation(); e.preventDefault(); }
   if (!confirm('删除此分类？分类下的笔记将移至"全部笔记"')) return;
   data.notes.forEach(n => { if (n.categoryId === catId) n.categoryId = null; });
   // Also handle child categories
@@ -1134,7 +1363,9 @@ function deleteCategory(catId, e) {
   };
   removeChildren(catId);
   data.categories = data.categories.filter(c => c.id !== catId);
-  if (currentCategoryId === catId) currentCategoryId = null;
+  // 当前选中的分类（含被连带删除的子分类）已不存在时回到“全部笔记”
+  if (typeof currentCategoryId === 'number' && !data.categories.some(c => c.id === currentCategoryId)) currentCategoryId = null;
+  updateKbListTitle();
   saveData(); renderCategoryTree(); renderNoteList();
 }
 
@@ -1146,7 +1377,7 @@ function toggleCategoryExpand(catId, e) {
 
 function selectCategory(catId) {
   currentCategoryId = catId;
-  document.getElementById('kb-list-title').textContent = catId === null ? '全部笔记' : (data.categories.find(c => c.id === catId)?.name || '全部笔记');
+  updateKbListTitle();
   renderCategoryTree(); renderNoteList();
 }
 
@@ -1185,6 +1416,7 @@ function renderCategoryTree() {
         <span class="tree-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg></span>
         <span>${escHtml(cat.name)}</span>
         <span class="tree-count">${count}</span>
+        <button type="button" class="tree-del" onclick="deleteCategory(${cat.id},event)" title="删除分类" aria-label="删除分类 ${escHtml(cat.name)}">×</button>
       </div>`;
       if (hasChildren) {
         s += `<div class="kb-tree-children ${expanded?'':'collapsed'}">${renderLevel(cat.id)}</div>`;
@@ -1208,18 +1440,68 @@ function renderCategoryTree() {
 }
 
 // --- Note CRUD ---
+// 输入防抖：立即更新内存模型并落盘，列表/预览重绘与编辑时间延后合并执行
+function onNoteInput(immediate) {
+  if (!currentNoteId) return;
+  const note = data.notes.find(n => n.id === currentNoteId);
+  if (!note) return;
+  note.title = document.getElementById('kb-title').value;
+  note.content = document.getElementById('kb-content').value;
+  saveData();
+  notePendingTs = true;
+  renderWordCountText((note.content || '').replace(/\s/g, '').length);
+  if (immediate) {
+    updateWordCount(note);
+    updateEditTime(note);
+    updatePreview();
+  }
+  if (noteUiTimer) clearTimeout(noteUiTimer);
+  noteUiTimer = setTimeout(() => {
+    noteUiTimer = null;
+    commitNoteUi();
+  }, 250);
+}
+
+function commitNoteUi() {
+  if (!currentNoteId) { notePendingTs = false; return; }
+  const note = data.notes.find(n => n.id === currentNoteId);
+  if (!note) { notePendingTs = false; return; }
+  if (notePendingTs) {
+    note.updatedAt = new Date().toISOString();
+    notePendingTs = false;
+    saveData();
+  }
+  renderNoteList();
+  updateWordCount(note);
+  updateEditTime(note);
+  updatePreview();
+}
+
+// 切换/新增/删除笔记前，把尚未提交的 updatedAt 应用到旧笔记并取消待执行重绘
+function flushNoteEdit() {
+  if (noteUiTimer) { clearTimeout(noteUiTimer); noteUiTimer = null; }
+  if (notePendingTs && currentNoteId) {
+    const note = data.notes.find(n => n.id === currentNoteId);
+    if (note) { note.updatedAt = new Date().toISOString(); saveData(); }
+  }
+  notePendingTs = false;
+}
+
 function addNote() {
+  flushNoteEdit();
   const note = {
     id: genId(), title: '无标题笔记', content: '', tags: [],
-    categoryId: (currentCategoryId && typeof currentCategoryId === 'number') ? currentCategoryId : null,
+    categoryId: (typeof currentCategoryId === 'number') ? currentCategoryId : null,
     pinned: false, starred: false,
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
   };
   data.notes.unshift(note); currentNoteId = note.id;
-  saveData(); renderNotes(); renderCategoryTree(); loadNoteEditor(note);
+  saveData(); renderNoteList(); renderCategoryTree(); loadNoteEditor(note);
 }
 
 function selectNote(id) {
+  if (id === currentNoteId) return;
+  flushNoteEdit();
   currentNoteId = id;
   const note = data.notes.find(n => n.id === id);
   if (note) loadNoteEditor(note);
@@ -1240,27 +1522,26 @@ function loadNoteEditor(note) {
   if (starBtn) starBtn.classList.toggle('active', !!note.starred);
 }
 
-function saveCurrentNote() {
-  if (!currentNoteId) return;
-  const note = data.notes.find(n => n.id === currentNoteId); if (!note) return;
-  note.title = document.getElementById('kb-title').value;
-  note.content = document.getElementById('kb-content').value;
-  note.updatedAt = new Date().toISOString();
-  saveData(); renderNoteList(); updateWordCount(note); updateEditTime(note);
-}
-
 function deleteCurrentNote() {
   if (!currentNoteId) return;
   if (!confirm('确认删除这篇笔记吗？')) return;
+  if (noteUiTimer) { clearTimeout(noteUiTimer); noteUiTimer = null; }
+  notePendingTs = false;
   data.notes = data.notes.filter(n => n.id !== currentNoteId);
   currentNoteId = data.notes.length > 0 ? data.notes[0].id : null;
-  saveData(); renderNotes(); renderCategoryTree();
+  saveData(); renderNoteList(); renderCategoryTree();
   if (currentNoteId) loadNoteEditor(data.notes.find(n => n.id === currentNoteId));
-  else { document.getElementById('kb-title').value = ''; document.getElementById('kb-content').value = ''; clearEditorFooter(); }
+  else {
+    document.getElementById('kb-title').value = '';
+    document.getElementById('kb-content').value = '';
+    document.getElementById('kb-tags').innerHTML = '';
+    clearEditorFooter();
+    updatePreview();
+  }
 }
 
 function clearEditorFooter() {
-  document.getElementById('kb-word-count').innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> 0 字';
+  renderWordCountText(0);
   document.getElementById('kb-edit-time').innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> --';
 }
 
@@ -1307,25 +1588,40 @@ function getSortedNotes(notes) {
 function addTagToNote(tag) {
   tag = tag.trim(); if (!tag || !currentNoteId) return;
   const note = data.notes.find(n => n.id === currentNoteId);
-  if (note && !note.tags.includes(tag)) { note.tags.push(tag); saveData(); renderNoteTags(note); }
+  if (!note) return;
+  if (!Array.isArray(note.tags)) note.tags = [];
+  if (!note.tags.includes(tag)) { note.tags.push(tag); saveData(); renderNoteTags(note); }
 }
 
 function removeTag(tag) {
   if (!currentNoteId) return;
   const note = data.notes.find(n => n.id === currentNoteId);
-  if (note) { note.tags = note.tags.filter(t => t !== tag); saveData(); renderNoteTags(note); }
+  if (note && Array.isArray(note.tags)) { note.tags = note.tags.filter(t => t !== tag); saveData(); renderNoteTags(note); }
 }
 
 function renderNoteTags(note) {
   const c = document.getElementById('kb-tags');
-  c.innerHTML = note.tags.map(t => `<span class="kb-tag" onclick="removeTag('${escHtml(t)}')" title="点击移除">${escHtml(t)} ×</span>`).join('');
+  const tags = Array.isArray(note.tags) ? note.tags : [];
+  // 标签名只放进 data-tag 属性（已转义），不再拼进内联 onclick
+  c.innerHTML = tags.map(t => `<span class="kb-tag" role="button" tabindex="0" data-tag="${escHtml(t)}" title="点击移除">${escHtml(t)} ×</span>`).join('');
 }
 
 // --- Word Count & Edit Time ---
+function renderWordCountText(chars) {
+  // 输入时只改数字节点，避免每次按键重建整段 SVG HTML
+  let num = document.getElementById('kb-word-count-num');
+  if (!num) {
+    const wrap = document.getElementById('kb-word-count');
+    if (!wrap) return;
+    wrap.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> <span id="kb-word-count-num"></span> 字';
+    num = document.getElementById('kb-word-count-num');
+  }
+  num.textContent = chars;
+}
+
 function updateWordCount(note) {
   const content = note.content || '';
-  const chars = content.replace(/\s/g, '').length;
-  document.getElementById('kb-word-count').innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> ${chars} 字`;
+  renderWordCountText(content.replace(/\s/g, '').length);
 }
 
 function updateEditTime(note) {
@@ -1370,43 +1666,64 @@ function sanitizeUrl(url) {
 }
 
 function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
+  return escHtml(text);
 }
 
 function renderMarkdown(md) {
   if (!md) return '<p style="color:var(--text-tertiary)">预览区域</p>';
-  let html = md;
-  // Code blocks (must be processed first)
-  html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) =>
-    '<pre><code>' + escapeHtml(code) + '</code></pre>');
-  // Headings
-  html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
-  html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
-  html = html.replace(/^# (.+)$/gm, '<h1>$1</h1>');
-  // Bold, Italic, Strikethrough
-  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
-  html = html.replace(/~~(.+?)~~/g, '<del>$1</del>');
-  // Inline code
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-  // Links — sanitize URL to prevent javascript: protocol attacks
-  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, text, url) =>
-    '<a href="' + sanitizeUrl(url) + '" target="_blank" rel="noopener noreferrer">' + text + '</a>');
-  // Images — sanitize URL
-  html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) =>
-    '<img src="' + sanitizeUrl(url) + '" alt="' + escapeHtml(alt) + '">');
-  // Blockquote
-  html = html.replace(/^> (.+)$/gm, '<blockquote>$1</blockquote>');
-  // Horizontal rule
-  html = html.replace(/^---+$/gm, '<hr>');
-  // Unordered list
-  html = html.replace(/^- (.+)$/gm, '<li>$1</li>');
-  html = html.replace(/(<li>.*<\/li>\n?)+/g, '<ul>$&</ul>');
-  // Paragraphs (lines not already wrapped)
-  html = html.replace(/^(?!<[hublop/]|<li|<hr|<pre|<blockquote)(.+)$/gm, '<p>$1</p>');
-  return html;
+
+  // 1) 先抽出围栏代码块（原文），换成占位符，后续规则不会作用到代码块内部
+  const codeBlocks = [];
+  let text = String(md).replace(/\u0000/g, '').replace(/\r\n?/g, '\n').replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    codeBlocks.push('<pre><code>' + escapeHtml(code) + '</code></pre>');
+    return '\n\u0000B' + (codeBlocks.length - 1) + '\u0000\n';
+  });
+
+  // 2) 先对整段原文做 HTML 转义，之后的替换只会产出受控标签
+  text = escapeHtml(text);
+
+  // 3) 行内代码同样用占位符保护，避免其中的 * ~ 被当成格式
+  const inlineCodes = [];
+  text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+    inlineCodes.push('<code>' + code + '</code>');
+    return '\u0000C' + (inlineCodes.length - 1) + '\u0000';
+  });
+
+  const decodeAmp = s => s.replace(/&amp;/g, '&');
+  text = text
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/~~(.+?)~~/g, '<del>$1</del>')
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) =>
+      '<img src="' + escHtml(sanitizeUrl(decodeAmp(url))) + '" alt="' + alt + '" loading="lazy">')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) =>
+      '<a href="' + escHtml(sanitizeUrl(decodeAmp(url))) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>');
+
+  // 4) 按行处理块级结构：标题、分割线、引用、无序/有序列表、段落
+  const out = [];
+  let listType = null;
+  const closeList = () => { if (listType) { out.push('</' + listType + '>'); listType = null; } };
+  const openList = (type) => { if (listType !== type) { closeList(); out.push('<' + type + '>'); listType = type; } };
+
+  text.split('\n').forEach(rawLine => {
+    const line = rawLine.trim();
+    if (!line) { closeList(); return; }
+    let m;
+    if ((m = line.match(/^\u0000B(\d+)\u0000$/))) { closeList(); out.push(codeBlocks[+m[1]]); return; }
+    if ((m = line.match(/^(#{1,3}) (.+)$/))) { closeList(); const lvl = m[1].length; out.push(`<h${lvl}>${m[2]}</h${lvl}>`); return; }
+    if (/^-{3,}$/.test(line)) { closeList(); out.push('<hr>'); return; }
+    if ((m = line.match(/^&gt; (.+)$/))) { closeList(); out.push(`<blockquote>${m[1]}</blockquote>`); return; }
+    if ((m = line.match(/^- (.+)$/))) { openList('ul'); out.push(`<li>${m[1]}</li>`); return; }
+    if ((m = line.match(/^\d+\. (.+)$/))) { openList('ol'); out.push(`<li>${m[1]}</li>`); return; }
+    closeList();
+    out.push(`<p>${line}</p>`);
+  });
+  closeList();
+
+  // 5) 还原行内代码与代码块占位符
+  return out.join('\n')
+    .replace(/\u0000C(\d+)\u0000/g, (_, i) => inlineCodes[+i])
+    .replace(/\u0000B(\d+)\u0000/g, (_, i) => codeBlocks[+i]);
 }
 
 // --- Rich Text Toolbar Helpers ---
@@ -1416,7 +1733,7 @@ function insertMd(before, after) {
   const selected = ta.value.substring(start, end);
   const text = before + (selected || '文本') + after;
   ta.setRangeText(text, start, end, 'select');
-  ta.focus(); saveCurrentNote(); updatePreview();
+  ta.focus(); onNoteInput(true);
 }
 
 function insertLinePrefix(prefix) {
@@ -1424,7 +1741,7 @@ function insertLinePrefix(prefix) {
   const start = ta.selectionStart;
   const lineStart = ta.value.lastIndexOf('\n', start - 1) + 1;
   ta.setRangeText(prefix, lineStart, lineStart, 'end');
-  ta.focus(); saveCurrentNote(); updatePreview();
+  ta.focus(); onNoteInput(true);
 }
 
 function insertCodeBlock() {
@@ -1432,33 +1749,43 @@ function insertCodeBlock() {
   const start = ta.selectionStart, end = ta.selectionEnd;
   const selected = ta.value.substring(start, end);
   ta.setRangeText('\n```\n' + (selected || '代码') + '\n```\n', start, end, 'end');
-  ta.focus(); saveCurrentNote(); updatePreview();
+  ta.focus(); onNoteInput(true);
 }
 
 function insertHr() {
   const ta = document.getElementById('kb-content');
   const pos = ta.selectionStart;
   ta.setRangeText('\n---\n', pos, pos, 'end');
-  ta.focus(); saveCurrentNote(); updatePreview();
+  ta.focus(); onNoteInput(true);
 }
 
 // --- Filter ---
 function filterNotes(query) {
-  query = query.toLowerCase();
-  document.querySelectorAll('.kb-note-item').forEach(item => {
-    const t = (item.querySelector('h4')?.textContent || '').toLowerCase();
-    const p = (item.querySelector('.note-preview')?.textContent || '').toLowerCase();
-    item.style.display = (t.includes(query) || p.includes(query)) ? '' : 'none';
-  });
+  kbSearchQuery = String(query || '').trim().toLowerCase();
+  renderNoteList();
+}
+
+function onNoteItemKeydown(e, id) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectNote(id); }
 }
 
 // --- Render ---
 function renderNotes() {
   renderCategoryTree();
+  if (!data.notes.some(n => n.id === currentNoteId)) {
+    currentNoteId = data.notes.length > 0 ? data.notes[0].id : null;
+  }
   renderNoteList();
-  if (currentNoteId) { const n = data.notes.find(n => n.id === currentNoteId); if (n) loadNoteEditor(n); }
-  else if (data.notes.length > 0) { currentNoteId = data.notes[0].id; loadNoteEditor(data.notes[0]); }
-  else { clearEditorFooter(); }
+  if (currentNoteId) {
+    const n = data.notes.find(n => n.id === currentNoteId);
+    if (n) loadNoteEditor(n);
+  } else {
+    document.getElementById('kb-title').value = '';
+    document.getElementById('kb-content').value = '';
+    document.getElementById('kb-tags').innerHTML = '';
+    clearEditorFooter();
+  }
 }
 
 function renderNoteList() {
@@ -1474,23 +1801,34 @@ function renderNoteList() {
     notes = notes.filter(n => n.categoryId === currentCategoryId);
   }
 
+  // 搜索作为状态参与过滤：匹配标题、全文正文与标签，重绘后依然生效
+  if (kbSearchQuery) {
+    notes = notes.filter(n => {
+      const haystack = ((n.title || '') + '\n' + (n.content || '') + '\n' +
+        (Array.isArray(n.tags) ? n.tags.join(' ') : '')).toLowerCase();
+      return haystack.includes(kbSearchQuery);
+    });
+  }
+
   const sorted = getSortedNotes(notes);
 
   if (sorted.length === 0) {
-    c.innerHTML = `<div class="empty-state" style="padding:24px"><div class="empty-icon">${ICONS.edit}</div><p>暂无笔记</p><p class="empty-sub">点击"新建"创建笔记</p></div>`;
+    const searching = !!kbSearchQuery;
+    c.innerHTML = `<div class="empty-state" style="padding:24px"><div class="empty-icon">${ICONS.edit}</div><p>${searching ? '没有匹配的笔记' : '暂无笔记'}</p><p class="empty-sub">${searching ? '换个关键词试试，支持搜索标题、正文与标签' : '点击"新建"创建笔记'}</p></div>`;
     return;
   }
   c.innerHTML = sorted.map(n => {
-    const preview = n.content.substring(0, 60) || '暂无内容';
+    const content = n.content || '';
+    const preview = content.substring(0, 60) || '暂无内容';
     const dateStr = new Date(n.updatedAt).toLocaleDateString('zh-CN');
-    const chars = (n.content || '').replace(/\s/g, '').length;
-    return `<div class="kb-note-item ${n.id===currentNoteId?'active':''}" onclick="selectNote(${n.id})">
-      <h4>${n.pinned?'<span class="pin-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 1 1 0 001-1V4a1 1 0 00-1-1H8a1 1 0 00-1 1v1a1 1 0 001 1 1 1 0 011 1z"/></svg></span>':''}${n.starred?'<span class="star-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>':''}${escHtml(n.title)}</h4>
+    const chars = content.replace(/\s/g, '').length;
+    return `<div class="kb-note-item ${n.id===currentNoteId?'active':''}" role="button" tabindex="0" onclick="selectNote(${n.id})" onkeydown="onNoteItemKeydown(event,${n.id})">
+      <h4>${n.pinned?'<span class="pin-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 1 1 0 001-1V4a1 1 0 00-1-1H8a1 1 0 00-1 1v1a1 1 0 001 1 1 1 0 011 1z"/></svg></span>':''}${n.starred?'<span class="star-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>':''}${escHtml(n.title || '无标题笔记')}</h4>
       <div class="note-preview">${escHtml(preview)}</div>
       <div class="note-meta"><span>${dateStr}</span><span>${chars} 字</span></div>
       <div class="kb-note-actions">
-        <button onclick="toggleNotePin(${n.id},event)" title="${n.pinned?'取消置顶':'置顶'}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 1 1 0 001-1V4a1 1 0 00-1-1H8a1 1 0 00-1 1v1a1 1 0 001 1 1 1 0 011 1z"/></svg></button>
-        <button onclick="toggleNoteStar(${n.id},event)" title="${n.starred?'取消收藏':'收藏'}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
+        <button onclick="toggleNotePin(${n.id},event)" title="${n.pinned?'取消置顶':'置顶'}" aria-label="${n.pinned?'取消置顶':'置顶'}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 1 1 0 001-1V4a1 1 0 00-1-1H8a1 1 0 00-1 1v1a1 1 0 001 1 1 1 0 011 1z"/></svg></button>
+        <button onclick="toggleNoteStar(${n.id},event)" title="${n.starred?'取消收藏':'收藏'}" aria-label="${n.starred?'取消收藏':'收藏'}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
       </div>
     </div>`;
   }).join('');
@@ -1505,14 +1843,27 @@ function exportData() {
   a.download = `tasknote_backup_${today()}.json`; a.click(); URL.revokeObjectURL(a.href);
 }
 
+function cancelPendingWrites() {
+  clearTimeout(localSaveTimer); localSaveTimer = null;
+  clearTimeout(saveTimer); saveTimer = null;
+  if (noteUiTimer) { clearTimeout(noteUiTimer); noteUiTimer = null; }
+  notePendingTs = false;
+}
+
 function importData(event) {
   const file = event.target.files[0]; if (!file) return;
   const reader = new FileReader();
   reader.onload = function(e) {
     try {
       const imported = JSON.parse(e.target.result);
-      if (imported.todos && imported.okrs && imported.notes) {
-        if (confirm('导入将覆盖所有当前数据，确认继续？')) { data = imported; saveData(); location.reload(); }
+      if (imported && typeof imported === 'object' &&
+          Array.isArray(imported.todos) && Array.isArray(imported.okrs) && Array.isArray(imported.notes)) {
+        if (confirm('导入将覆盖所有当前数据，确认继续？')) {
+          cancelPendingWrites();
+          data = migrateData(imported);
+          writeLocalNow(); // 同步落盘，避免 reload 取消 300ms 防抖导致导入结果丢失
+          location.reload();
+        }
       } else alert('文件格式不正确');
     } catch(err) { alert('文件解析失败：' + err.message); }
   };
@@ -1522,7 +1873,10 @@ function importData(event) {
 function clearAllData() {
   if (confirm('确认清除所有数据吗？此操作不可恢复！')) {
     if (confirm('再次确认：清除后数据无法恢复，建议先导出备份。继续清除？')) {
-      data = getDefaultData(); saveData(); location.reload();
+      cancelPendingWrites();
+      data = getDefaultData();
+      writeLocalNow(); // 同步落盘后再刷新
+      location.reload();
     }
   }
 }
@@ -1548,134 +1902,200 @@ const PARTICLE_COLORS = {
   success:['rgba(255,255,255,0.6)', 'rgba(167,243,208,0.5)', 'rgba(52,211,153,0.4)']
 };
 
+const motionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+function prefersReducedMotion() { return !!(motionQuery && motionQuery.matches); }
+
 function initParticleCards() {
   const cards = document.querySelectorAll('.stat-card[data-theme]');
+  const reduceMotion = prefersReducedMotion();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2); // 高分屏上限 2x，避免 3x/4x 设备绘制过大画布
+
   cards.forEach(card => {
+    if (typeof card._particleCleanup === 'function') card._particleCleanup();
     const canvas = card.querySelector('canvas.particle-canvas');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const theme = card.dataset.theme;
-    const colors = PARTICLE_COLORS[theme] || PARTICLE_COLORS.indigo;
-
-    // Resize canvas to card size
-    const resize = () => {
-      const rect = card.getBoundingClientRect();
-      canvas.width = rect.width * window.devicePixelRatio;
-      canvas.height = rect.height * window.devicePixelRatio;
-      ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
-    };
-    resize();
-
-    // Create particles
-    const particles = [];
-    const count = 30;
-    const rect = card.getBoundingClientRect();
-    for (let i = 0; i < count; i++) {
-      particles.push({
-        x: Math.random() * rect.width,
-        y: Math.random() * rect.height,
-        r: Math.random() * 3 + 1,
-        vx: (Math.random() - 0.5) * 0.5,
-        vy: (Math.random() - 0.5) * 0.5,
-        color: colors[Math.floor(Math.random() * colors.length)],
-        phase: Math.random() * Math.PI * 2
-      });
-    }
-
-    // Mouse tracking for 3D tilt + glare + particle attraction
-    let mouseX = 0.5, mouseY = 0.5, isHovering = false;
+    if (!ctx) return;
+    const colors = PARTICLE_COLORS[card.dataset.theme] || PARTICLE_COLORS.indigo;
     const glare = card.querySelector('.card-glare');
 
-    card.addEventListener('mousemove', e => {
-      const r = card.getBoundingClientRect();
-      mouseX = (e.clientX - r.left) / r.width;
-      mouseY = (e.clientY - r.top) / r.height;
-      isHovering = true;
-
-      // 3D tilt
-      const rotateY = (mouseX - 0.5) * 20;
-      const rotateX = -(mouseY - 0.5) * 20;
-      card.style.transform = `perspective(800px) rotateX(${rotateX}deg) rotateY(${rotateY}deg) scale(1.04)`;
-
-      // Glare follows mouse
-      if (glare) {
-        glare.style.setProperty('--glare-x', (mouseX * 100) + '%');
-        glare.style.setProperty('--glare-y', (mouseY * 100) + '%');
-      }
-    });
-
-    card.addEventListener('mouseleave', () => {
-      isHovering = false;
-      card.style.transform = '';
-    });
-
-    // Animation loop
-    let animId;
+    let width = 0, height = 0;
+    let particles = [];
+    let rafId = null;
     let time = 0;
-    function animate() {
-      time += 0.016;
-      const r = card.getBoundingClientRect();
-      ctx.clearRect(0, 0, r.width, r.height);
+    let mouseX = 0.5, mouseY = 0.5, isHovering = false;
+    let disposed = false;
+    const linkDist = 60;
+    const linkDistSq = linkDist * linkDist;
+    const count = window.innerWidth < 640 ? 14 : 24;
 
-      particles.forEach(p => {
-        // Fluid-like movement
+    const createParticles = () => {
+      particles = [];
+      for (let i = 0; i < count; i++) {
+        particles.push({
+          x: Math.random() * width,
+          y: Math.random() * height,
+          r: Math.random() * 3 + 1,
+          vx: (Math.random() - 0.5) * 0.5,
+          vy: (Math.random() - 0.5) * 0.5,
+          color: colors[Math.floor(Math.random() * colors.length)],
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+    };
+
+    // 只在尺寸变化时读取布局；动画帧内使用缓存的 width/height
+    const resize = () => {
+      const rect = card.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      width = rect.width; height = rect.height;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // 覆盖变换，避免重复 scale 累积
+      if (particles.length === 0) createParticles();
+      return true;
+    };
+
+    const draw = () => {
+      if (width <= 0 || height <= 0) return;
+      ctx.clearRect(0, 0, width, height);
+      const n = particles.length;
+      for (let i = 0; i < n; i++) {
+        const p = particles[i];
         p.x += p.vx + Math.sin(time + p.phase) * 0.3;
         p.y += p.vy + Math.cos(time * 0.7 + p.phase) * 0.2;
-
-        // Mouse attraction when hovering
         if (isHovering) {
-          const dx = mouseX * r.width - p.x;
-          const dy = mouseY * r.height - p.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < 100) {
+          const dx = mouseX * width - p.x;
+          const dy = mouseY * height - p.y;
+          if (dx * dx + dy * dy < 10000) { // 距离平方 < 100^2
             p.x += dx * 0.015;
             p.y += dy * 0.015;
           }
         }
+        if (p.x < -5) p.x = width + 5;
+        if (p.x > width + 5) p.x = -5;
+        if (p.y < -5) p.y = height + 5;
+        if (p.y > height + 5) p.y = -5;
 
-        // Wrap around edges
-        if (p.x < -5) p.x = r.width + 5;
-        if (p.x > r.width + 5) p.x = -5;
-        if (p.y < -5) p.y = r.height + 5;
-        if (p.y > r.height + 5) p.y = -5;
-
-        // Draw particle with glow
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
         ctx.fillStyle = p.color;
         ctx.fill();
-
-        // Draw connection lines between nearby particles
-        particles.forEach(p2 => {
-          if (p === p2) return;
-          const dx = p.x - p2.x;
-          const dy = p.y - p2.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < 60) {
+      }
+      // 连线只遍历 i < j 的组合，计算量减半
+      for (let i = 0; i < n; i++) {
+        const p = particles[i];
+        for (let j = i + 1; j < n; j++) {
+          const q = particles[j];
+          const dx = p.x - q.x, dy = p.y - q.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < linkDistSq) {
+            const alpha = 0.15 * (1 - Math.sqrt(d2) / linkDist);
             ctx.beginPath();
             ctx.moveTo(p.x, p.y);
-            ctx.lineTo(p2.x, p2.y);
-            ctx.strokeStyle = `rgba(255,255,255,${0.15 * (1 - dist / 60)})`;
+            ctx.lineTo(q.x, q.y);
+            ctx.strokeStyle = 'rgba(255,255,255,' + alpha.toFixed(3) + ')';
             ctx.lineWidth = 0.5;
             ctx.stroke();
           }
-        });
-      });
+        }
+      }
+    };
 
-      animId = requestAnimationFrame(animate);
+    const frame = () => {
+      if (disposed) { rafId = null; return; }
+      time += 0.016;
+      draw();
+      rafId = requestAnimationFrame(frame);
+    };
+    const start = () => {
+      if (disposed || reduceMotion || rafId !== null) return;
+      if (width <= 0 && !resize()) return;
+      rafId = requestAnimationFrame(frame);
+    };
+    const stop = () => {
+      if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+    };
+
+    // 鼠标倾斜 / 高光 / 粒子吸附（减少动态效果时全部跳过）
+    const onMouseMove = e => {
+      const r = card.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      mouseX = (e.clientX - r.left) / r.width;
+      mouseY = (e.clientY - r.top) / r.height;
+      isHovering = true;
+      const rotateY = (mouseX - 0.5) * 20;
+      const rotateX = -(mouseY - 0.5) * 20;
+      card.style.transform = `perspective(800px) rotateX(${rotateX.toFixed(2)}deg) rotateY(${rotateY.toFixed(2)}deg) scale(1.04)`;
+      if (glare) {
+        glare.style.setProperty('--glare-x', (mouseX * 100) + '%');
+        glare.style.setProperty('--glare-y', (mouseY * 100) + '%');
+      }
+    };
+    const onMouseLeave = () => {
+      isHovering = false;
+      card.style.transform = '';
+    };
+
+    const onResize = () => {
+      if (resize() && (reduceMotion || rafId === null)) draw();
+    };
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(onResize);
+      ro.observe(card);
+    } else {
+      window.addEventListener('resize', onResize);
     }
 
-    // Only animate when card is visible (IntersectionObserver)
-    const observer = new IntersectionObserver(entries => {
-      entries.forEach(entry => {
-        if (entry.isIntersecting) { if (!animId) animate(); }
-        else { cancelAnimationFrame(animId); animId = null; }
-      });
-    }, { threshold: 0.1 });
-    observer.observe(card);
+    let io = null;
+    resize();
+    if (reduceMotion) {
+      draw(); // 只绘制一帧静态粒子，不创建动画循环
+    } else {
+      card.addEventListener('mousemove', onMouseMove);
+      card.addEventListener('mouseleave', onMouseLeave);
+      if (typeof IntersectionObserver !== 'undefined') {
+        // 仅在卡片可见时运行动画
+        io = new IntersectionObserver(entries => {
+          entries.forEach(entry => {
+            if (entry.isIntersecting) start(); else stop();
+          });
+        }, { threshold: 0.1 });
+        io.observe(card);
+      } else {
+        start();
+      }
+    }
 
-    // Store cleanup reference
-    card._particleCleanup = () => { cancelAnimationFrame(animId); observer.disconnect(); };
+    // 供 renderDashboard() 重写卡片前调用，清理动画循环与观察器
+    card._particleCleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      stop();
+      if (io) io.disconnect();
+      if (ro) ro.disconnect(); else window.removeEventListener('resize', onResize);
+      card.removeEventListener('mousemove', onMouseMove);
+      card.removeEventListener('mouseleave', onMouseLeave);
+      card.style.transform = '';
+      card._particleCleanup = null;
+    };
+  });
+}
+
+// 标签删除：容器级事件委托，读取 data-tag，避免把标签名拼进内联 JS
+function bindKbTagEvents() {
+  const tags = document.getElementById('kb-tags');
+  if (!tags) return;
+  const removeFromEvent = e => {
+    const el = e.target.closest ? e.target.closest('[data-tag]') : null;
+    if (el && tags.contains(el)) removeTag(el.dataset.tag);
+  };
+  tags.addEventListener('click', removeFromEvent);
+  tags.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const el = e.target.closest ? e.target.closest('[data-tag]') : null;
+    if (el && tags.contains(el)) { e.preventDefault(); removeTag(el.dataset.tag); }
   });
 }
 
@@ -1687,23 +2107,37 @@ async function init() {
   const wd = ['日','一','二','三','四','五','六'];
   document.getElementById('topbar-date').textContent = `${now.getFullYear()}年${now.getMonth()+1}月${now.getDate()}日 星期${wd[now.getDay()]}`;
   initCalendar(); initHeatmap(); initDatePicker(); updateBadge(); renderDashboard();
-  
-  // Setup Supabase auth
+  bindKbTagEvents();
+
+  // 页面隐藏/离开时把尚未触发的本地防抖写入立即落盘
+  window.addEventListener('pagehide', flushLocal);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushLocal();
+      if (notePendingTs) {
+        if (noteUiTimer) { clearTimeout(noteUiTimer); noteUiTimer = null; }
+        const note = data.notes.find(n => n.id === currentNoteId);
+        if (note) note.updatedAt = new Date().toISOString();
+        notePendingTs = false;
+        clearTimeout(localSaveTimer); localSaveTimer = null;
+        writeLocalNow();
+      }
+    } else if (currentUser && cloudDirty && !saveTimer && !authSyncing) {
+      // 切回前台时重试之前失败的云端同步
+      pushCloudNow();
+    }
+  });
+  window.addEventListener('online', () => {
+    if (!currentUser || authSyncing) return;
+    if (cloudDirty) runAuthSync({ announce: false });
+  });
+
+  // Setup Supabase auth —— 单一入口：onAuthStateChange 会派发 INITIAL_SESSION
   if (supa) {
     supa.auth.onAuthStateChange((event, session) => {
-      onAuthChange(event, session);
+      // 回调保持同步且快速；网络同步延后执行，避免阻塞后续 auth 事件
+      setTimeout(() => { onAuthChange(event, session); }, 0);
     });
-    // Check existing session
-    const { data: { session } } = await supa.auth.getSession();
-    if (session) {
-      currentUser = session.user;
-            const cloudData = await loadCloudData();
-      if (cloudData) {
-        data = migrateData(cloudData);
-        renderDashboard();
-      }
-    }
-    updateSidebarUser();
   }
 }
 
