@@ -4,6 +4,8 @@
 
 纯前端项目，无需构建：直接用浏览器打开 `index.html` 即可使用。
 
+**在线地址**：<https://xinye25125763-cmd.github.io/task-note/>（GitHub Pages，`master` 分支根目录自动部署）
+
 ## 功能
 
 - **待办**：优先级旗标、日期选择、未来 7 天 / 无优先级 / 已完成筛选、逾期分组
@@ -49,6 +51,15 @@ create policy "user_data_update_own" on public.user_data
 ```
 
 不配置 Supabase 也能完整使用，数据仅保存在浏览器 `localStorage`（键：`tasknote_data`）。
+
+### 上线后需要同步修改的 Supabase Auth 配置
+
+线上部署后，到 Supabase Dashboard → **Authentication → URL Configuration**：
+
+- **Site URL** 改为 `https://xinye25125763-cmd.github.io/task-note/`
+- **Redirect URLs** 加入 `https://xinye25125763-cmd.github.io/task-note/`（本地调试可同时保留 `http://localhost:8080`）
+
+注册确认邮件里的回跳链接会使用 Site URL；不改的话，线上注册邮件会跳回旧地址（如 localhost）导致无法完成验证。另外请确认 `user_data` 表和上面的 RLS 策略已执行，否则登录后同步会提示失败。
 
 ## 数据与迁移
 
