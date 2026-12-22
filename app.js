@@ -29,8 +29,8 @@ const OKR_ICONS_KEYS = ['okr_target','okr_rocket','okr_bulb','okr_chart','okr_st
 //  (Row Level Security must be enabled in Supabase dashboard).
 //  For production, consider using environment variables via a build step.
 // ================================================================
-const SUPABASE_URL = 'https://pvnhxijfvjidfudqvyzl.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InB2bmh4aWpmdmppZGZ1ZHF2eXpsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU1OTE5NjIsImV4cCI6MjEwMTE2Nzk2Mn0.jVbhFo7FnPSTv5dZLcT7gJLLUaL0Vd7uh8y7llwEo5M';
+const SUPABASE_URL = 'https://guplutkrbjsauqijdiia.supabase.co';
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imd1cGx1dGtyYmpzYXVxaWpkaWlhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI4NTc4ODksImV4cCI6MjEwODQzMzg4OX0.xblXTlJGSD-7L0rBgWtSc94sAcCVnXh-D4plhm6Y8Ec';
 let supa = null;
 let currentUser = null;
 let saveTimer = null;
