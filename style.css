@@ -505,6 +505,28 @@ overflow: hidden; transition: all 0.3s cubic-bezier(0.4,0,0.2,1);
 .dp-option-row .dp-option-value { color: var(--text-tertiary); font-size: 12px; }
 .dp-option-row .dp-option-arrow { color: var(--text-tertiary); font-size: 14px; }
 
+/* 时间精确到秒（时:分:秒） */
+.dp-time-row { cursor: pointer; }
+.dp-time-row.has-time .dp-option-value { color: var(--primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+.dp-time-row .dp-option-arrow { transition: transform var(--transition); }
+.dp-time-row[aria-expanded="true"] .dp-option-arrow { transform: rotate(90deg); }
+.dp-time-panel {
+  display: flex; align-items: center; gap: 6px; padding: 8px 16px 12px 44px;
+  background: var(--surface-alt);
+}
+.dp-time-select {
+  flex: 1; min-width: 0; padding: 6px 4px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); color: var(--text);
+  font-size: 13px; font-variant-numeric: tabular-nums; text-align: center; cursor: pointer;
+}
+.dp-time-select:focus { outline: none; border-color: var(--primary); }
+.dp-time-sep { color: var(--text-tertiary); font-weight: 700; }
+.dp-time-clear {
+  flex-shrink: 0; padding: 6px 8px; border: none; border-radius: 6px;
+  background: none; color: var(--text-tertiary); font-size: 12px; cursor: pointer;
+}
+.dp-time-clear:hover { color: var(--error); background: var(--surface); }
+
 /* Footer */
 .dp-footer {
   display: flex; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--border-light);

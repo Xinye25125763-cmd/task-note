@@ -118,6 +118,10 @@ function migrateData(d) {
     if (!Number.isFinite(t.id)) t.id = 0; // 无效 id 会被下方 nextId 修正后重新分配前仍可显示
     t.flag = t.flag || 4;
     t.done = !!t.done;
+    // 兼容旧数据：时间统一成 HH:MM:SS
+    if (t.time != null && typeof t.time !== 'string') t.time = null;
+    if (typeof t.time === 'string' && /^\d{1,2}:\d{2}$/.test(t.time)) t.time = t.time.padStart(5, '0') + ':00';
+    if (typeof t.time === 'string' && !/^\d{2}:\d{2}:\d{2}$/.test(t.time)) t.time = null;
   });
   d.notes.forEach(n => {
     if (!n || typeof n !== 'object') return;
@@ -788,7 +792,7 @@ function selectFlag(f) {
 // ================================================================
 let dpYear, dpMonth; // datepicker calendar state
 let dpSelectedDate = null; // selected date string 'YYYY-MM-DD'
-let dpSelectedTime = null; // selected time string 'HH:mm' or null
+let dpSelectedTime = null; // selected time string 'HH:MM:SS' or null
 let dpPeriodStart = null;
 let dpPeriodEnd = null;
 let dpCurrentTab = 'date';
@@ -798,6 +802,72 @@ function initDatePicker() {
   dpYear = n.getFullYear();
   dpMonth = n.getMonth();
   updateDateBtnDay();
+  initDpTimeSelects();
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+function formatTimeSec(d) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+// 时间下拉项初始化（时 00-23 / 分 00-59 / 秒 00-59）
+function initDpTimeSelects() {
+  const fill = (id, max) => {
+    const el = document.getElementById(id);
+    if (!el || el.options.length) return;
+    let html = '';
+    for (let i = 0; i <= max; i++) html += `<option value="${pad2(i)}">${pad2(i)}</option>`;
+    el.innerHTML = html;
+  };
+  fill('dp-time-h', 23); fill('dp-time-m', 59); fill('dp-time-s', 59);
+  syncDpTimeUI();
+}
+
+// 把 dpSelectedTime 同步到下拉框与行内文案
+function syncDpTimeUI() {
+  const h = document.getElementById('dp-time-h');
+  const m = document.getElementById('dp-time-m');
+  const s = document.getElementById('dp-time-s');
+  const val = document.getElementById('dp-time-value');
+  const row = document.getElementById('dp-time-row');
+  const parts = dpSelectedTime ? dpSelectedTime.split(':') : null;
+  if (h && parts) { h.value = parts[0]; m.value = parts[1]; s.value = parts[2]; }
+  if (val) val.textContent = dpSelectedTime || '未设置';
+  if (row) row.classList.toggle('has-time', !!dpSelectedTime);
+}
+
+// 用户改任一（时/分/秒）下拉后即时更新已选时间
+function onDpTimeChange() {
+  const h = document.getElementById('dp-time-h').value;
+  const m = document.getElementById('dp-time-m').value;
+  const s = document.getElementById('dp-time-s').value;
+  dpSelectedTime = `${h}:${m}:${s}`;
+  syncDpTimeUI();
+}
+
+function toggleDpTimeInput(e) {
+  e && e.stopPropagation();
+  const panel = document.getElementById('dp-time-panel');
+  const row = document.getElementById('dp-time-row');
+  const willOpen = panel.style.display === 'none' || !panel.style.display;
+  if (willOpen) {
+    // 未设置时间时，点击即用当前时刻（到秒）作为默认值
+    if (!dpSelectedTime) dpSelectedTime = formatTimeSec(new Date());
+    initDpTimeSelects();
+    syncDpTimeUI();
+  }
+  panel.style.display = willOpen ? '' : 'none';
+  if (row) row.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+}
+
+function dpClearTime() {
+  dpSelectedTime = null;
+  syncDpTimeUI();
+  const panel = document.getElementById('dp-time-panel');
+  if (panel) panel.style.display = 'none';
+  const row = document.getElementById('dp-time-row');
+  if (row) row.setAttribute('aria-expanded', 'false');
 }
 
 function updateDateBtnDay() {
@@ -814,6 +884,11 @@ function toggleDatePicker(e) {
     document.getElementById('flag-popover').classList.remove('open');
     initDatePicker();
     renderDpCalendar();
+    // 每次打开默认收起时间编辑面板，保持弹层整洁
+    const tp = document.getElementById('dp-time-panel');
+    if (tp) tp.style.display = 'none';
+    const tr = document.getElementById('dp-time-row');
+    if (tr) tr.setAttribute('aria-expanded', 'false');
   }
 }
 
@@ -864,8 +939,8 @@ function dpShortcut(type) {
     }
     case 'evening':
       dpSelectedDate = formatDate(n);
-      dpSelectedTime = '20:00';
-      document.getElementById('dp-time-value').textContent = '20:00';
+      dpSelectedTime = '20:00:00';
+      syncDpTimeUI();
       break;
   }
   // Navigate calendar to selected month
@@ -921,25 +996,12 @@ function dpSelectDay(dateStr) {
   renderDpCalendar();
 }
 
-function toggleDpTimeInput() {
-  const el = document.getElementById('dp-time-value');
-  if (dpSelectedTime) {
-    // Clear time
-    dpSelectedTime = null;
-    el.textContent = '';
-  } else {
-    // Set default time
-    dpSelectedTime = '09:00';
-    el.textContent = '09:00';
-  }
-}
-
 function dpClear() {
   dpSelectedDate = null;
   dpSelectedTime = null;
   dpPeriodStart = null;
   dpPeriodEnd = null;
-  document.getElementById('dp-time-value').textContent = '';
+  dpClearTime();
   document.getElementById('todo-date-btn').classList.remove('has-date');
   document.getElementById('todo-datepicker').classList.remove('open');
   renderDpCalendar();
@@ -1026,7 +1088,7 @@ function renderTodoItem(t) {
     <span class="todo-text">${escHtml(t.text)}</span>
     <span class="todo-flag-icon">${renderFlagIcon(t.flag)}</span>
     <span class="todo-meta">
-      <span class="todo-date${isOverdue?' overdue':''}">${escHtml(t.date)}</span>
+      <span class="todo-date${isOverdue?' overdue':''}">${escHtml(t.date)}${t.time ? ' ' + escHtml(t.time) : ''}</span>
     </span>
     <button class="todo-delete" onclick="deleteTodo(${t.id})" aria-label="删除待办" title="删除">×</button>
   </div>`;

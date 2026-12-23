@@ -184,11 +184,19 @@
                   </div>
                   <div class="dp-days" id="dp-days"></div>
                   <div class="dp-options">
-                    <div class="dp-option-row" onclick="toggleDpTimeInput()">
+                    <div class="dp-option-row dp-time-row" id="dp-time-row" onclick="toggleDpTimeInput(event)" role="button" tabindex="0" aria-expanded="false" aria-controls="dp-time-panel" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleDpTimeInput(event);}">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
                       <span class="dp-option-label">时间</span>
-                      <span class="dp-option-value" id="dp-time-value"></span>
-                      <span class="dp-option-arrow">›</span>
+                      <span class="dp-option-value" id="dp-time-value">未设置</span>
+                      <span class="dp-option-arrow" id="dp-time-arrow">›</span>
+                    </div>
+                    <div class="dp-time-panel" id="dp-time-panel">
+                      <select class="dp-time-select" id="dp-time-h" aria-label="时" onchange="onDpTimeChange()"></select>
+                      <span class="dp-time-sep">:</span>
+                      <select class="dp-time-select" id="dp-time-m" aria-label="分" onchange="onDpTimeChange()"></select>
+                      <span class="dp-time-sep">:</span>
+                      <select class="dp-time-select" id="dp-time-s" aria-label="秒" onchange="onDpTimeChange()"></select>
+                      <button type="button" class="dp-time-clear" onclick="dpClearTime()" title="清除时间">清除</button>
                     </div>
                     <div class="dp-option-row">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg>
