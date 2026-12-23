@@ -643,6 +643,152 @@
     }
   });
 
+  // ---------- Calendar（月 / 周视图） ----------
+  test('calendar month: day cells render task chips and day panel lists details', () => {
+    const saved = data.todos;
+    data.todos = [
+      { id: 9101, text: '月度规划会', date: '2026-12-24', time: '09:30:00', duration: 60, flag: 1, done: false },
+      { id: 9102, text: '整理笔记', date: '2026-12-24', time: null, duration: null, flag: 4, done: true },
+      { id: 9103, text: '明天任务', date: '2026-12-25', time: '15:00:00', duration: 90, flag: 2, done: false }
+    ];
+    try {
+      calState.view = 'month';
+      calState.cursor = new Date(2026, 11, 1);
+      calState.selected = '2026-12-24';
+      switchPage('calendar');
+      const cells = document.querySelectorAll('#m-grid .m-cell');
+      ok(cells.length >= 28, 'month grid rendered whole weeks');
+      const cell = document.querySelector('#m-grid .m-cell[data-date="2026-12-24"]');
+      ok(cell, 'target date cell exists');
+      eq(cell.querySelectorAll('.m-chip').length, 2, 'two task chips in the date cell');
+      ok(cell.classList.contains('selected'), 'selected cell highlighted');
+      ok(cell.querySelector('.m-chip.p-high'), 'high flag maps to priority color');
+      const panel = document.getElementById('day-panel');
+      eq(panel.querySelectorAll('.dp-item').length, 2, 'day panel lists day tasks');
+      ok(panel.textContent.includes('月度规划会'), 'panel shows task text');
+      ok(panel.textContent.includes('1h'), 'panel shows duration');
+      ok(panel.querySelector('.dp-edit'), 'edit button exists');
+    } finally {
+      data.todos = saved;
+      calState.view = 'month';
+      calState.cursor = new Date();
+      calState.selected = today();
+    }
+  });
+
+  test('calendar week (时间在上): 7 day rows, blocks, width sliders persist and reset', () => {
+    const saved = data.todos;
+    data.todos = [
+      { id: 9201, text: '上午会议', date: '2026-12-24', time: '09:30:00', duration: 60, flag: 1, done: false },
+      { id: 9202, text: '全天整理', date: '2026-12-24', time: null, duration: null, flag: 4, done: false },
+      { id: 9203, text: '重叠任务', date: '2026-12-24', time: '09:45:00', duration: 30, flag: 2, done: false }
+    ];
+    try {
+      localStorage.removeItem('tasknote_calendar_settings_v1');
+      calState.view = 'week';
+      calState.weekLayout = 'top';
+      calState.dayColW = 112;
+      calState.hourW = 52;
+      calState.minColW = 110;
+      calState.cursor = new Date(2026, 11, 24);
+      calState.selected = '2026-12-24';
+      renderCalendar();
+      ok(!document.getElementById('week-top').hidden && document.getElementById('week-left').hidden, 'top layout visible by default');
+      eq(document.querySelectorAll('#wh-body .wh-row').length, 7, '7 day rows');
+      eq(document.querySelectorAll('#wh-head .wh-hcell').length, 24, '24 hour cells');
+      const firstDay = document.querySelector('#wh-body .wh-day');
+      eq(firstDay.style.width, '112px', 'day column uses dayColW');
+      ok(document.getElementById('wh-body').textContent.includes('全天 1 项'), 'untimed task summarized in day column');
+      const blocks = document.querySelectorAll('#wh-body .wh-task');
+      eq(blocks.length, 2, 'timed tasks drawn as blocks');
+      ok(blocks[0].style.top !== blocks[1].style.top, 'overlapping tasks split into lanes');
+
+      const hour = document.getElementById('wp-hour');
+      hour.value = 70;
+      hour.dispatchEvent(new Event('input', { bubbles: true }));
+      eq(calState.hourW, 70, 'hour width updated');
+      eq(document.querySelector('#wh-head .wh-hcell').style.width, '70px', 'header follows new width');
+      const stored = JSON.parse(localStorage.getItem('tasknote_calendar_settings_v1'));
+      eq(stored.hourW, 70, 'hour width persisted');
+      eq(stored.weekLayout, 'top', 'layout persisted');
+      eq(stored.view, 'week', 'view persisted');
+
+      // 重新读取设置应保持用户调节值
+      calState.hourW = 52;
+      loadCalendarSettings();
+      eq(calState.hourW, 70, 'settings reload keeps tuned width');
+
+      document.getElementById('wp-reset').click();
+      eq(calState.hourW, 52, 'reset restores default hour width');
+      eq(calState.dayColW, 112, 'reset restores default day column');
+    } finally {
+      data.todos = saved;
+      localStorage.removeItem('tasknote_calendar_settings_v1');
+      calState.view = 'month';
+      calState.weekLayout = 'top';
+      calState.dayColW = 112;
+      calState.hourW = 52;
+      calState.minColW = 110;
+      calState.cursor = new Date();
+      calState.selected = today();
+    }
+  });
+
+  test('calendar week (时间在左) + slot click + quick add + toggle update data', () => {
+    const saved = data.todos, savedNextId = data.nextId;
+    data.todos = [
+      { id: 9301, text: '已有任务', date: '2026-12-24', time: '10:00:00', duration: 60, flag: 4, done: false }
+    ];
+    try {
+      calState.view = 'week';
+      calState.weekLayout = 'left';
+      calState.cursor = new Date(2026, 11, 24);
+      calState.selected = '2026-12-24';
+      renderCalendar();
+      ok(!document.getElementById('week-left').hidden && document.getElementById('week-top').hidden, 'left layout visible');
+      eq(document.querySelectorAll('#w-grid .w-col').length, 7, '7 day columns');
+      ok(document.querySelector('#w-grid .w-task'), 'timed task rendered on timeline');
+      ok(document.getElementById('w-grid').innerHTML.includes('已有任务'), 'task text rendered');
+
+      // 时间在左：点击空白时段按 30 分钟取整填入时间
+      calSlotAddLeft({ clientY: 48 * 9.4 }, { getBoundingClientRect: () => ({ top: 0 }) }, '2026-12-25');
+      eq(calState.selected, '2026-12-25', 'slot click selects that day');
+      eq(calState.addTime, '09:00', 'click time rounded to 30 min');
+      calState.weekLayout = 'top';
+      renderCalendar();
+      calSlotAddTop({ clientX: 52 * 9.5 }, { getBoundingClientRect: () => ({ left: 0 }) }, '2026-12-25');
+      eq(calState.addTime, '09:30', 'top layout slot click fills time');
+      eq(document.getElementById('dp-add-time').value, '09:30', 'sidebar time input filled');
+
+      // 侧栏快速添加
+      document.getElementById('dp-add-text').value = '新建任务';
+      document.getElementById('dp-add-time').value = '09:30';
+      calAddTask();
+      const added = data.todos.find(t => t.text === '新建任务');
+      ok(added, 'task added to data.todos');
+      eq(added.date, '2026-12-25', 'added to selected date');
+      eq(added.time, '09:30:00', 'time normalized to HH:MM:SS');
+      eq(added.flag, 4, 'default flag');
+      ok(document.getElementById('day-panel').textContent.includes('新建任务'), 'sidebar refreshed with new task');
+
+      // 勾选完成并落库
+      calToggleTodo(added.id);
+      eq(added.done, true, 'toggle marks done');
+      ok(document.querySelector('#day-panel .dp-item.done'), 'done item styled');
+      calToggleTodo(added.id);
+      eq(added.done, false, 'toggle back');
+    } finally {
+      data.todos = saved;
+      data.nextId = savedNextId;
+      calState.view = 'month';
+      calState.weekLayout = 'top';
+      calState.cursor = new Date();
+      calState.selected = today();
+      calState.addTime = '';
+      switchPage('dashboard');
+    }
+  });
+
   const summary = 'SUMMARY pass=' + (results.length - failed) + ' fail=' + failed;
   const pre = document.createElement('pre');
   pre.id = 'test-output';

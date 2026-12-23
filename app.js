@@ -1729,56 +1729,552 @@ function updateBadge() {
 }
 
 // ================================================================
-//  CALENDAR
+//  CALENDAR（月视图 / 周视图：时间在上 / 时间在左，列宽可调并记住）
 // ================================================================
-let calYear, calMonth;
-function initCalendar() { const n = new Date(); calYear = n.getFullYear(); calMonth = n.getMonth(); }
+const CAL_SETTINGS_KEY = 'tasknote_calendar_settings_v1';
+const CAL_DEFAULTS = { view: 'month', weekLayout: 'top', dayColW: 112, hourW: 52, minColW: 110 };
+const CAL_RANGES = { dayColW: [80, 180], hourW: [40, 90], minColW: [96, 190] };
+const CAL_HOUR_H = 48;
+const CAL_WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const CAL_CHECK_SVG = '<svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>';
 
-function changeMonth(delta) {
-  calMonth += delta;
-  if (calMonth<0) { calMonth=11; calYear--; }
-  if (calMonth>11) { calMonth=0; calYear++; }
+const calPad = n => String(n).padStart(2, '0');
+const calYmd = d => `${d.getFullYear()}-${calPad(d.getMonth() + 1)}-${calPad(d.getDate())}`;
+const calParseYmd = s => { const [y, m, d] = String(s).split('-').map(Number); return new Date(y, m - 1, d); };
+const calAddDays = (d, n) => { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() + n); return x; };
+const calStartOfWeek = d => calAddDays(d, -((d.getDay() + 6) % 7));
+const calFmtHM = min => `${calPad(Math.floor(min / 60))}:${calPad(min % 60)}`;
+const calPri = t => t.flag === 1 ? ' p-high' : t.flag === 2 ? ' p-medium' : '';
+
+function calTimeToMin(s) {
+  if (!s) return null;
+  const p = String(s).split(':').map(Number);
+  if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) return null;
+  return Math.max(0, Math.min(1440, p[0] * 60 + p[1]));
+}
+
+function calTasksOn(dateStr) {
+  return data.todos.filter(t => t && t.date === dateStr).sort((a, b) => {
+    if (!!a.done !== !!b.done) return a.done ? 1 : 0;
+    const am = calTimeToMin(a.time), bm = calTimeToMin(b.time);
+    if (am === null && bm === null) return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    if (am === null) return 1;
+    if (bm === null) return -1;
+    return am - bm;
+  });
+}
+
+const calState = {
+  view: CAL_DEFAULTS.view, cursor: new Date(), selected: '', selectedTaskId: null,
+  addTime: '', weekLayout: CAL_DEFAULTS.weekLayout,
+  dayColW: CAL_DEFAULTS.dayColW, hourW: CAL_DEFAULTS.hourW, minColW: CAL_DEFAULTS.minColW,
+  hScroll: null, weekScroll: null, bound: false
+};
+
+function calClamp(key, val) {
+  const [lo, hi] = CAL_RANGES[key];
+  const n = Math.round(Number(val));
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : CAL_DEFAULTS[key];
+}
+
+function loadCalendarSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CAL_SETTINGS_KEY) || 'null');
+    if (!raw || typeof raw !== 'object') return;
+    if (raw.view === 'month' || raw.view === 'week') calState.view = raw.view;
+    if (raw.weekLayout === 'top' || raw.weekLayout === 'left') calState.weekLayout = raw.weekLayout;
+    calState.dayColW = calClamp('dayColW', raw.dayColW === undefined ? CAL_DEFAULTS.dayColW : raw.dayColW);
+    calState.hourW = calClamp('hourW', raw.hourW === undefined ? CAL_DEFAULTS.hourW : raw.hourW);
+    calState.minColW = calClamp('minColW', raw.minColW === undefined ? CAL_DEFAULTS.minColW : raw.minColW);
+  } catch (e) { /* 本地存储不可用时使用默认值 */ }
+}
+
+function saveCalendarSettings() {
+  try {
+    localStorage.setItem(CAL_SETTINGS_KEY, JSON.stringify({
+      view: calState.view, weekLayout: calState.weekLayout,
+      dayColW: calState.dayColW, hourW: calState.hourW, minColW: calState.minColW
+    }));
+  } catch (e) { /* 忽略写入失败 */ }
+}
+
+function renderCalendarTitle() {
+  const el = document.getElementById('cal-title');
+  if (!el) return;
+  const cur = calState.cursor;
+  if (calState.view === 'month') {
+    el.textContent = `${cur.getFullYear()}年${cur.getMonth() + 1}月`;
+    return;
+  }
+  const mon = calStartOfWeek(cur), sun = calAddDays(mon, 6);
+  const sameM = mon.getMonth() === sun.getMonth() && mon.getFullYear() === sun.getFullYear();
+  if (sameM) el.textContent = `${mon.getFullYear()}年${mon.getMonth() + 1}月${mon.getDate()}日 – ${sun.getDate()}日`;
+  else if (mon.getFullYear() === sun.getFullYear()) el.textContent = `${mon.getFullYear()}年${mon.getMonth() + 1}月${mon.getDate()}日 – ${sun.getMonth() + 1}月${sun.getDate()}日`;
+  else el.textContent = `${mon.getFullYear()}年${mon.getMonth() + 1}月${mon.getDate()}日 – ${sun.getFullYear()}年${sun.getMonth() + 1}月${sun.getDate()}日`;
+}
+
+function renderCalendar() {
+  const monthView = document.getElementById('month-view');
+  const weekView = document.getElementById('week-view');
+  if (!monthView || !weekView) return;
+  if (!calState.selected) calState.selected = today();
+  renderCalendarTitle();
+  monthView.hidden = calState.view !== 'month';
+  weekView.hidden = calState.view !== 'week';
+  document.querySelectorAll('.seg-btn[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === calState.view));
+  if (calState.view === 'month') renderCalendarMonth(); else renderCalendarWeek();
+  renderCalendarSidebar();
+}
+
+function shiftCalendar(dir) {
+  if (calState.view === 'month') calState.cursor = new Date(calState.cursor.getFullYear(), calState.cursor.getMonth() + dir, 1);
+  else calState.cursor = calAddDays(calState.cursor, 7 * dir);
   renderCalendar();
 }
 
-function goToday() { const n = new Date(); calYear=n.getFullYear(); calMonth=n.getMonth(); renderCalendar(); }
+function calSelectDate(dateStr, taskId) {
+  calState.selected = dateStr;
+  calState.selectedTaskId = taskId || null;
+  renderCalendar();
+}
 
-function renderCalendar() {
-  const months = ['一月','二月','三月','四月','五月','六月','七月','八月','九月','十月','十一月','十二月'];
-  document.getElementById('cal-month-label').textContent = `${calYear}年 ${months[calMonth]}`;
-  const container = document.getElementById('calendar-days');
-  const first = new Date(calYear, calMonth, 1);
-  const last = new Date(calYear, calMonth+1, 0);
-  let startWd = (first.getDay()+6)%7;
+function calGoToday() {
+  const n = new Date();
+  calState.cursor = new Date(n.getFullYear(), n.getMonth(), n.getDate());
+  calState.selected = today();
+  calState.selectedTaskId = null;
+  calState.addTime = '';
+  renderCalendar();
+}
+
+/* ============ 月视图 ============ */
+function renderCalendarMonth() {
+  const grid = document.getElementById('m-grid');
+  if (!grid) return;
+  const y = calState.cursor.getFullYear(), m = calState.cursor.getMonth();
+  const first = new Date(y, m, 1), last = new Date(y, m + 1, 0);
+  const offset = (first.getDay() + 6) % 7;
+  const total = Math.ceil((offset + last.getDate()) / 7) * 7;
   const todayStr = today();
   let html = '';
-
-  const prevLast = new Date(calYear, calMonth, 0);
-  for (let i = startWd-1; i >= 0; i--) {
-    const d = prevLast.getDate()-i;
-    html += calDayHtml(d, formatDate(new Date(calYear, calMonth-1, d)), true, todayStr);
+  for (let i = 0; i < total; i++) {
+    const d = calAddDays(first, i - offset);
+    const ds = calYmd(d);
+    const other = d.getMonth() !== m;
+    const tasks = calTasksOn(ds);
+    let chips = '';
+    tasks.slice(0, 3).forEach(t => {
+      const hm = t.time ? t.time.slice(0, 5) : '';
+      chips += '<div class="m-chip' + calPri(t) + (t.done ? ' done' : '') + '">' +
+        (hm ? '<span class="ct">' + hm + '</span>' : '') +
+        '<span class="cname">' + escHtml(t.text) + '</span></div>';
+    });
+    if (tasks.length > 3) chips += '<div class="m-more">+' + (tasks.length - 3) + ' 更多</div>';
+    const cls = 'm-cell' + (other ? ' other' : '') + (ds === todayStr ? ' today' : '') + (ds === calState.selected ? ' selected' : '');
+    html += '<div class="' + cls + '" data-date="' + ds + '" onclick="calSelectDate(\'' + ds + '\')">' +
+      '<div class="m-head"><span class="m-num">' + d.getDate() + '</span>' +
+      '<button class="m-add" title="添加到这一天" onclick="event.stopPropagation();calQuickAdd(\'' + ds + '\')"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button></div>' +
+      '<div class="m-chips">' + chips + '</div></div>';
   }
-  for (let d = 1; d <= last.getDate(); d++) {
-    html += calDayHtml(d, formatDate(new Date(calYear, calMonth, d)), false, todayStr);
-  }
-  const total = startWd + last.getDate();
-  const rem = total%7===0?0:7-(total%7);
-  for (let d = 1; d <= rem; d++) {
-    html += calDayHtml(d, formatDate(new Date(calYear, calMonth+1, d)), true, todayStr);
-  }
-  container.innerHTML = html;
+  grid.innerHTML = html;
 }
 
-function calDayHtml(day, dateStr, other, todayStr) {
-  const tasks = data.todos.filter(t => t.date === dateStr);
-  let cls = 'calendar-day';
-  if (other) cls += ' other-month';
-  if (dateStr === todayStr) cls += ' today';
-  let th = '';
-  tasks.slice(0,2).forEach(t => { th += `<div class="day-task">${escHtml(t.text)}</div>`; });
-  if (tasks.length > 2) th += `<div class="day-more">+${tasks.length-2} 更多</div>`;
-  return `<div class="${cls}" title="${dateStr}"><span class="day-num">${day}</span><div class="day-tasks">${th}</div></div>`;
+/* ============ 周视图：公共入口 + 列宽设置 ============ */
+function renderCalendarWeek() {
+  const isTop = calState.weekLayout === 'top';
+  const topEl = document.getElementById('week-top');
+  const leftEl = document.getElementById('week-left');
+  if (topEl) topEl.hidden = !isTop;
+  if (leftEl) leftEl.hidden = isTop;
+  document.querySelectorAll('.wl-btn').forEach(b => b.classList.toggle('active', b.dataset.layout === calState.weekLayout));
+  syncCalendarWeekSettings();
+  if (isTop) renderCalendarWeekTop(); else renderCalendarWeekLeft();
 }
+
+function syncCalendarWeekSettings() {
+  const isTop = calState.weekLayout === 'top';
+  const setHidden = (id, hidden) => { const el = document.getElementById(id); if (el) el.hidden = hidden; };
+  setHidden('wp-row-daycol', !isTop);
+  setHidden('wp-row-hour', !isTop);
+  setHidden('wp-row-mincol', isTop);
+  const setVal = (id, value) => { const el = document.getElementById(id); if (el) el.value = value; };
+  setVal('wp-daycol', calState.dayColW);
+  setVal('wp-hour', calState.hourW);
+  setVal('wp-mincol', calState.minColW);
+  const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  setText('wp-val-daycol', calState.dayColW + 'px');
+  setText('wp-val-hour', calState.hourW + 'px');
+  setText('wp-val-mincol', calState.minColW + 'px');
+  setText('wp-note', isTop
+    ? '左侧日期列可调宽；时间轴超出卡片宽度时横向滚动，默认定位在 07:00 附近。'
+    : '每天列宽不小于该值；7 列放不下时出现横向滚动，不再挤压任务文字。');
+}
+
+/* ============ 周视图：时间在上（星期/日期在左列） ============ */
+function renderCalendarWeekTop() {
+  const mon = calStartOfWeek(calState.cursor);
+  const days = Array.from({ length: 7 }, (_, i) => calAddDays(mon, i));
+  const dayW = calState.dayColW, hw = calState.hourW;
+  const todayStr = today();
+
+  const headEl = document.getElementById('wh-head');
+  const bodyEl = document.getElementById('wh-body');
+  const innerEl = document.getElementById('wh-inner');
+  const scroller = document.getElementById('wh-scroll');
+  if (!headEl || !bodyEl || !innerEl || !scroller) return;
+
+  let head = '<div class="wh-corner" style="width:' + dayW + 'px">时间</div>';
+  for (let h = 0; h < 24; h++) {
+    head += '<div class="wh-hcell" style="width:' + hw + 'px;flex-basis:' + hw + 'px">' + calPad(h) + ':00</div>';
+  }
+  headEl.innerHTML = head;
+  innerEl.style.width = (dayW + 24 * hw) + 'px';
+
+  const now = new Date();
+  const nowMins = now.getHours() * 60 + now.getMinutes();
+  const laneGap = 4, padY = 5, rowH = 68;
+  let body = '';
+
+  days.forEach(d => {
+    const ds = calYmd(d);
+    const isToday = ds === todayStr;
+    const all = calTasksOn(ds);
+    const untimed = all.filter(t => !t.time);
+    const timed = all.filter(t => !!t.time);
+
+    const dcls = 'wh-day' + (isToday ? ' today' : '') + (ds === calState.selected ? ' selected' : '');
+    let dcell = '<div class="' + dcls + '" style="width:' + dayW + 'px" onclick="calSelectDate(\'' + ds + '\')">' +
+      '<div class="hd-top"><span class="hd-name">' + CAL_WEEKDAYS[(d.getDay() + 6) % 7] + '</span><span class="hd-num">' + d.getDate() + '</span></div>';
+    if (untimed.length) {
+      const doneN = untimed.filter(t => t.done).length;
+      dcell += '<div class="hd-allday" title="' + escHtml(untimed.map(t => t.text).join('、')) + '">全天 ' + untimed.length + ' 项' + (doneN ? ' · 完成 ' + doneN : '') + '</div>';
+    }
+    dcell += '</div>';
+
+    const items = timed.map(t => {
+      const start = calTimeToMin(t.time);
+      const dur = t.duration || 45;
+      return { t: t, start: start, dur: dur, end: Math.min(start + dur, 1440) };
+    }).sort((a, b) => a.start - b.start || b.end - a.end);
+
+    const lanes = [];
+    items.forEach(it => {
+      let li = -1;
+      for (let i = 0; i < lanes.length; i++) { if (lanes[i] <= it.start) { li = i; break; } }
+      if (li < 0) { li = lanes.length; lanes.push(it.end); } else { lanes[li] = it.end; }
+      it.lane = li;
+    });
+    const laneCount = Math.max(1, lanes.length);
+    const blockH = Math.max(20, (rowH - padY * 2 - (laneCount - 1) * laneGap) / laneCount);
+    let blocks = '';
+    items.forEach(it => {
+      const t = it.t;
+      const left = it.start / 60 * hw;
+      const width = Math.max(20, it.dur / 60 * hw - 3);
+      const compact = blockH < 34 || width < 64;
+      const top = padY + it.lane * (blockH + laneGap);
+      const endMin = Math.min(it.start + (t.duration || 45), 1440);
+      const timeTxt = t.time.slice(0, 5) + '–' + calFmtHM(endMin);
+      blocks += '<div class="w-task wh-task' + calPri(t) + (t.done ? ' done' : '') + (compact ? ' compact' : '') +
+        '" style="top:' + top + 'px;height:' + blockH + 'px;left:' + left + 'px;width:' + width + 'px"' +
+        ' onclick="event.stopPropagation();calSelectDate(\'' + ds + '\',' + t.id + ')" title="' + escHtml(t.text) + ' ' + timeTxt + '">' +
+        '<div class="wt-title">' + escHtml(t.text) + '</div><div class="wt-time">' + timeTxt + '</div></div>';
+    });
+
+    const trackStyle = 'width:' + (24 * hw) + 'px;background-size:' + hw + 'px 100%,' + (hw / 2) + 'px 100%';
+    let track = '<div class="wh-track' + (isToday ? ' today' : '') + '" style="' + trackStyle + '" onclick="calSlotAddTop(event,this,\'' + ds + '\')">' + blocks;
+    if (isToday) track += '<div class="wh-now" style="left:' + (nowMins / 60 * hw) + 'px"></div>';
+    track += '</div>';
+
+    body += '<div class="wh-row">' + dcell + track + '</div>';
+  });
+
+  bodyEl.innerHTML = body;
+  scroller.scrollLeft = calState.hScroll == null ? 7 * hw : calState.hScroll;
+}
+
+function calSlotAddTop(e, el, ds) {
+  const rect = el.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  let mins = Math.floor((x / calState.hourW) * 60 / 30) * 30;
+  mins = Math.max(0, Math.min(23 * 60 + 30, mins));
+  calState.selected = ds;
+  calState.selectedTaskId = null;
+  calState.addTime = calFmtHM(mins);
+  renderCalendar();
+  setTimeout(() => { const inp = document.getElementById('dp-add-text'); if (inp) inp.focus(); }, 0);
+}
+
+/* ============ 周视图：时间在左（星期/日期在上，可横向滚动） ============ */
+function renderCalendarWeekLeft() {
+  const mon = calStartOfWeek(calState.cursor);
+  const days = Array.from({ length: 7 }, (_, i) => calAddDays(mon, i));
+  const todayStr = today();
+
+  const headEl = document.getElementById('w-head');
+  const adEl = document.getElementById('w-allday');
+  const gridEl = document.getElementById('w-grid');
+  const scrollEl = document.getElementById('w-scroll');
+  const vinnerEl = document.getElementById('w-vinner');
+  if (!headEl || !adEl || !gridEl || !scrollEl || !vinnerEl) return;
+
+  // 星期表头
+  let head = '<div class="w-corner"></div>';
+  days.forEach(d => {
+    const ds = calYmd(d);
+    const cls = 'w-dayhead' + (ds === todayStr ? ' today' : '') + (ds === calState.selected ? ' selected' : '');
+    head += '<button class="' + cls + '" onclick="calSelectDate(\'' + ds + '\')"><span class="wd-name">' + CAL_WEEKDAYS[(d.getDay() + 6) % 7] + '</span><span class="wd-num">' + d.getDate() + '</span></button>';
+  });
+  headEl.innerHTML = head;
+
+  // 全天事项行
+  let hasAllDay = false, adHtml = '<div class="wa-label">全天</div>';
+  days.forEach(d => {
+    const ds = calYmd(d);
+    const arr = calTasksOn(ds).filter(t => !t.time);
+    if (arr.length) hasAllDay = true;
+    let chips = arr.slice(0, 2).map(t => '<div class="wa-chip' + calPri(t) + (t.done ? ' done' : '') + '" onclick="event.stopPropagation();calSelectDate(\'' + ds + '\',' + t.id + ')">' + escHtml(t.text) + '</div>').join('');
+    if (arr.length > 2) chips += '<div class="wa-more">+' + (arr.length - 2) + '</div>';
+    adHtml += '<div class="wa-cell" onclick="calQuickAdd(\'' + ds + '\')">' + chips + '</div>';
+  });
+  adEl.hidden = !hasAllDay;
+  adEl.innerHTML = hasAllDay ? adHtml : '';
+
+  // 时间网格
+  const H = CAL_HOUR_H * 24;
+  let grid = '<div class="w-gutter" style="height:' + H + 'px">';
+  for (let h = 1; h < 24; h++) grid += '<div class="w-hour-label" style="top:' + (h * CAL_HOUR_H) + 'px">' + calPad(h) + ':00</div>';
+  grid += '</div>';
+
+  days.forEach(d => {
+    const ds = calYmd(d);
+    const timed = calTasksOn(ds).filter(t => !!t.time);
+    const items = timed.map(t => {
+      const start = calTimeToMin(t.time);
+      const dur = t.duration || 45;
+      return { t: t, start: start, dur: dur, end: Math.min(start + dur, 1440) };
+    }).sort((a, b) => a.start - b.start || b.end - a.end);
+    const lanes = [];
+    items.forEach(it => {
+      let li = lanes.findIndex(end => end <= it.start);
+      if (li < 0) { li = lanes.length; lanes.push(it.end); } else { lanes[li] = it.end; }
+      it.lane = li;
+    });
+    const laneCount = Math.max(1, lanes.length);
+    let blocks = '';
+    items.forEach(it => {
+      const top = it.start / 60 * CAL_HOUR_H;
+      const height = Math.max(28, Math.min(it.dur / 60 * CAL_HOUR_H, H - top));
+      const compact = height < 40;
+      const lw = 100 / laneCount;
+      const t = it.t;
+      const endMin = Math.min(it.start + (t.duration || 45), 1440);
+      const timeTxt = t.time.slice(0, 5) + '–' + calFmtHM(endMin);
+      blocks += '<div class="w-task' + calPri(t) + (t.done ? ' done' : '') + (compact ? ' compact' : '') +
+        '" style="top:' + top + 'px;height:' + height + 'px;left:calc(' + (it.lane * lw) + '% + 2px);width:calc(' + lw + '% - 4px)"' +
+        ' onclick="event.stopPropagation();calSelectDate(\'' + ds + '\',' + t.id + ')" title="' + escHtml(t.text) + '">' +
+        '<div class="wt-title">' + escHtml(t.text) + '</div><div class="wt-time">' + timeTxt + '</div></div>';
+    });
+    grid += '<div class="w-col' + (ds === todayStr ? ' today' : '') + '" style="height:' + H + 'px" onclick="calSlotAddLeft(event,this,\'' + ds + '\')">' + blocks + '</div>';
+  });
+
+  // 当前时间线
+  const now = new Date();
+  if (days.some(d => calYmd(d) === calYmd(now))) {
+    const mins = now.getHours() * 60 + now.getMinutes();
+    grid += '<div class="w-now" style="top:' + (mins / 60 * CAL_HOUR_H) + 'px"></div>';
+  }
+
+  gridEl.innerHTML = grid;
+  vinnerEl.style.minWidth = (56 + 7 * calState.minColW) + 'px';
+  scrollEl.scrollTop = calState.weekScroll == null ? 7.5 * CAL_HOUR_H : calState.weekScroll;
+}
+
+function calSlotAddLeft(e, el, ds) {
+  const rect = el.getBoundingClientRect();
+  const y = e.clientY - rect.top;
+  let mins = Math.floor((y / CAL_HOUR_H) * 60 / 30) * 30;
+  mins = Math.max(0, Math.min(23 * 60 + 30, mins));
+  calState.selected = ds;
+  calState.selectedTaskId = null;
+  calState.addTime = calFmtHM(mins);
+  renderCalendar();
+  setTimeout(() => { const inp = document.getElementById('dp-add-text'); if (inp) inp.focus(); }, 0);
+}
+
+function calQuickAdd(ds) {
+  calState.selected = ds;
+  calState.selectedTaskId = null;
+  calState.addTime = '';
+  renderCalendar();
+  const inp = document.getElementById('dp-add-text');
+  if (inp) inp.focus();
+}
+
+/* ============ 右侧当日详情 ============ */
+function renderCalendarSidebar() {
+  const panel = document.getElementById('day-panel');
+  if (!panel) return;
+  const ds = calState.selected || today();
+  const d = calParseYmd(ds);
+  const list = calTasksOn(ds);
+  const doneCount = list.filter(t => t.done).length;
+  const wd = CAL_WEEKDAYS[(d.getDay() + 6) % 7];
+  const isToday = ds === today();
+
+  let html = '<div class="dp-date">' + (d.getMonth() + 1) + '月' + d.getDate() + '日' +
+    '<span style="font-size:13px;font-weight:600;color:var(--text-tertiary)">' + wd + '</span>' +
+    (isToday ? '<span class="dp-badge">今天</span>' : '') + '</div>';
+  html += '<div class="dp-sub">' + (list.length ? ('共 ' + list.length + ' 项 · 已完成 ' + doneCount + ' 项') : '这一天还没有安排') + '</div>';
+  html += '<div class="dp-add">' +
+    '<input type="text" id="dp-add-text" placeholder="添加任务到这一天…" onkeydown="if(isSubmitEnter(event))calAddTask()">' +
+    '<input type="time" id="dp-add-time" step="1" value="' + (calState.addTime || '') + '" onchange="calSetAddTime(this.value)">' +
+    '<button class="dp-add-btn" onclick="calAddTask()" title="添加" aria-label="添加任务"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button></div>';
+
+  if (!list.length) {
+    html += '<div class="dp-empty"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>这一天是空的<br>在上方输入框添加一项，或切换到周视图点空白时段</div>';
+  } else {
+    html += '<div class="dp-list">';
+    list.forEach(t => {
+      let tags = '';
+      if (t.time) tags += '<span class="dp-tag time">' + t.time.slice(0, 5) + '</span>';
+      if (t.duration) tags += '<span class="dp-tag dur">' + escHtml(formatDurationText(t.duration)) + '</span>';
+      if (t.flag === 1) tags += '<span class="dp-tag p-high">高优先级</span>';
+      if (t.flag === 2) tags += '<span class="dp-tag p-medium">中优先级</span>';
+      if (!t.time) tags += '<span class="dp-tag">全天</span>';
+      const cls = 'dp-item' + (t.done ? ' done' : '') + (t.id === calState.selectedTaskId ? ' selected' : '');
+      html += '<div class="' + cls + '" onclick="calSelectDate(\'' + ds + '\',' + t.id + ')">' +
+        '<button class="dp-check" onclick="event.stopPropagation();calToggleTodo(' + t.id + ')" title="切换完成" aria-label="切换完成">' + CAL_CHECK_SVG + '</button>' +
+        '<div class="dp-body"><div class="dp-text">' + escHtml(t.text) + '</div><div class="dp-meta">' + tags + '</div></div>' +
+        '<button class="dp-edit" onclick="event.stopPropagation();openEditTodo(' + t.id + ')" title="编辑任务" aria-label="编辑任务">' +
+        '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button></div>';
+    });
+    html += '</div>';
+  }
+  html += '<div class="dp-hint"><b>交互说明</b>：点圆圈勾选完成，点铅笔可编辑；月视图日期格悬停右上角出现 + 可快速添加；周视图点击空白时段会按 30 分钟取整自动填入时间。</div>';
+  panel.innerHTML = html;
+}
+
+function calSetAddTime(v) { calState.addTime = v || ''; }
+
+function calToggleTodo(id) {
+  const t = data.todos.find(x => x.id === id);
+  if (!t) return;
+  t.done = !t.done;
+  saveData();
+  updateBadge();
+  renderCalendar();
+}
+
+function calAddTask() {
+  const inp = document.getElementById('dp-add-text');
+  if (!inp) return;
+  const text = (inp.value || '').trim();
+  if (!text) { inp.focus(); return; }
+  const timeInp = document.getElementById('dp-add-time');
+  let time = (timeInp && timeInp.value) || calState.addTime || '';
+  if (/^\d{2}:\d{2}$/.test(time)) time += ':00';
+  if (!/^\d{2}:\d{2}:\d{2}$/.test(time)) time = null;
+  data.todos.push({
+    id: genId(), text, flag: 4,
+    date: calState.selected || today(), time,
+    duration: null, done: false, createdAt: new Date().toISOString()
+  });
+  saveData();
+  calState.addTime = '';
+  updateBadge();
+  renderCalendar();
+  const again = document.getElementById('dp-add-text');
+  if (again) again.focus();
+}
+
+/* ============ 周视图控件与事件绑定 ============ */
+function bindCalendarEvents() {
+  if (calState.bound) return;
+  calState.bound = true;
+
+  const on = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+  on('btn-prev', 'click', () => shiftCalendar(-1));
+  on('btn-next', 'click', () => shiftCalendar(1));
+  on('btn-today', 'click', calGoToday);
+
+  document.querySelectorAll('.seg-btn[data-view]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (calState.view === btn.dataset.view) return;
+      calState.view = btn.dataset.view;
+      calState.cursor = calParseYmd(calState.selected || today());
+      calState.hScroll = null;
+      saveCalendarSettings();
+      renderCalendar();
+    });
+  });
+
+  document.querySelectorAll('.wl-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (calState.weekLayout === btn.dataset.layout) return;
+      calState.weekLayout = btn.dataset.layout;
+      calState.hScroll = null;
+      calState.weekScroll = null;
+      saveCalendarSettings();
+      renderCalendar();
+    });
+  });
+
+  const wPop = document.getElementById('w-pop');
+  const wSetBtn = document.getElementById('w-set-btn');
+  if (wPop && wSetBtn) {
+    wSetBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      wPop.hidden = !wPop.hidden;
+      wSetBtn.setAttribute('aria-expanded', String(!wPop.hidden));
+    });
+    wPop.addEventListener('click', e => e.stopPropagation());
+    document.addEventListener('click', () => {
+      if (!wPop.hidden) { wPop.hidden = true; wSetBtn.setAttribute('aria-expanded', 'false'); }
+    });
+  }
+
+  const bindRange = (id, key) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('input', function () {
+      calState[key] = calClamp(key, this.value);
+      calState.hScroll = null;
+      saveCalendarSettings();
+      renderCalendar();
+    });
+  };
+  bindRange('wp-daycol', 'dayColW');
+  bindRange('wp-hour', 'hourW');
+  bindRange('wp-mincol', 'minColW');
+
+  on('wp-reset', 'click', () => {
+    calState.dayColW = CAL_DEFAULTS.dayColW;
+    calState.hourW = CAL_DEFAULTS.hourW;
+    calState.minColW = CAL_DEFAULTS.minColW;
+    calState.hScroll = null;
+    saveCalendarSettings();
+    renderCalendar();
+  });
+
+  on('wh-scroll', 'scroll', function () {
+    if (calState.weekLayout === 'top') calState.hScroll = this.scrollLeft;
+  });
+  on('w-scroll', 'scroll', function () { calState.weekScroll = this.scrollTop; });
+}
+
+function initCalendar() {
+  loadCalendarSettings();
+  calState.cursor = new Date();
+  calState.selected = today();
+  calState.selectedTaskId = null;
+  calState.addTime = '';
+  calState.hScroll = null;
+  calState.weekScroll = null;
+  bindCalendarEvents();
+}
+
+window.calState = calState;
 
 // ================================================================
 //  HEATMAP
