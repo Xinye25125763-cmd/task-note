@@ -498,6 +498,82 @@
     switchPage('dashboard');
   });
 
+  test('dashboard kline: candlesticks and day/week/month lines derive from todo counts', () => {
+    const saved = data.todos;
+    data.todos = [
+      { id: 9001, text: 'k1', date: '2026-12-21', done: true, flag: 4 },
+      { id: 9002, text: 'k2', date: '2026-12-21', done: false, flag: 4 },
+      { id: 9003, text: 'k3', date: '2026-12-22', done: true, flag: 4 },
+      { id: 9004, text: 'k4', date: '2026-12-22', done: true, flag: 4 },
+      { id: 9005, text: 'k5', date: '2026-12-23', done: false, flag: 4 }
+    ];
+    try {
+      const d = buildKlineData('count', 30, new Date(2026, 11, 23));
+      eq(d.points.length, 30, '30 daily buckets');
+      ok(d.hasAny, 'has data');
+      eq(d.yMax, 2, 'yMax rounds up to max high');
+      const p21 = d.points.find(p => p.date === '2026-12-21');
+      const p22 = d.points.find(p => p.date === '2026-12-22');
+      const p23 = d.points.find(p => p.date === '2026-12-23');
+      eq(p21.open, 0, 'open = previous (idle) day close');
+      eq(p21.close, 1, 'close = done count');
+      eq(p21.high, 2, 'high = max(open, close, planned total)');
+      eq(p21.low, 0, 'low = min(open, close)');
+      eq(p22.open, 1, 'open = previous close');
+      eq(p22.close, 2, 'close = done count');
+      eq(p22.high, 2, 'high includes plan');
+      eq(p22.low, 1, 'low between open and close');
+      eq(p22.lineDay, 2, 'day line = current done');
+      ok(Math.abs(p22.lineWeek - 3 / 7) < 1e-9, 'week line = 7-day daily average');
+      ok(Math.abs(p22.lineMonth - 3 / 30) < 1e-9, 'month line = 30-day daily average');
+      eq(p23.open, 2, 'open follows previous close');
+      eq(p23.close, 0, 'unfinished day closes at 0');
+      eq(p23.high, 2, 'high keeps max with plan/open');
+      eq(p23.low, 0, 'low = 0 when close is 0');
+
+      const r = buildKlineData('rate', 30, new Date(2026, 11, 23));
+      eq(r.yMax, 100, 'rate axis fixed to 100%');
+      const r21 = r.points.find(p => p.date === '2026-12-21');
+      const r22 = r.points.find(p => p.date === '2026-12-22');
+      eq(r21.open, 0, 'rate open = previous idle day rate');
+      eq(r21.close, 50, 'rate = done / total');
+      eq(r21.high, 100, 'rate high reaches 100% plan target');
+      eq(r22.open, 50, 'rate open = previous rate');
+      eq(r22.close, 100, 'rate close = 100%');
+      ok(Math.abs(r22.lineWeek - 75) < 1e-9, 'weekly rolling rate = 3 done / 4 total up to that day');
+      ok(Math.abs(r22.lineMonth - 75) < 1e-9, 'monthly rolling rate = 3 done / 4 total up to that day');
+    } finally {
+      data.todos = saved;
+    }
+  });
+
+  test('dashboard kline: renders legend, empty state and metric switch without errors', () => {
+    const saved = data.todos;
+    try {
+      data.todos = [];
+      renderKline();
+      ok(document.getElementById('kline-empty').hidden === false, 'empty state shows without tasks');
+      data.todos = [
+        { id: 9101, text: 'k', date: today(), done: true, flag: 4 },
+        { id: 9102, text: 'k', date: today(), done: false, flag: 4 }
+      ];
+      renderKline();
+      ok(document.getElementById('kline-empty').hidden === true, 'empty state hides with tasks');
+      ok(document.getElementById('kline-l-day').textContent !== '—', 'legend day line updated');
+      ok(document.getElementById('kline-l-week').textContent !== '—', 'legend week line updated');
+      ok(document.getElementById('kline-l-month').textContent !== '—', 'legend month line updated');
+      setKlineMetric('rate');
+      ok(document.querySelector('.kline-seg-btn[data-metric="rate"]').classList.contains('active'), 'rate button active');
+      ok(!document.querySelector('.kline-seg-btn[data-metric="count"]').classList.contains('active'), 'count button inactive');
+      ok(document.getElementById('kline-note').textContent.includes('完成率'), 'rate note shown');
+      setKlineMetric('count');
+      ok(document.getElementById('kline-note').textContent.includes('日均完成数'), 'count note restored');
+    } finally {
+      data.todos = saved;
+      setKlineMetric('count');
+    }
+  });
+
   const summary = 'SUMMARY pass=' + (results.length - failed) + ' fail=' + failed;
   const pre = document.createElement('pre');
   pre.id = 'test-output';

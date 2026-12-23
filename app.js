@@ -772,6 +772,308 @@ function renderDashboard() {
   }
   mh += '</div>';
   mc.innerHTML = mh;
+
+  renderKline();
+}
+
+// ================================================================
+//  DASHBOARD — 日程 K 线（日 / 周 / 月）
+// ================================================================
+const KLINE_DAYS = 30;
+const KLINE_COLORS = {
+  up: '#e11d48', down: '#059669', flat: '#94a3b8',
+  lineDay: '#6366f1', lineWeek: '#f59e0b', lineMonth: '#0ea5e9',
+  grid: '#eef2f7', axis: '#94a3b8', crosshair: '#cbd5e1', target: '#c7d2fe'
+};
+let klineMetric = 'count'; // 'count' 任务数量 | 'rate' 完成率
+let klineHover = -1;
+let klineData = null;
+
+function getTodoStatsByDate() {
+  const map = {};
+  (data.todos || []).forEach(t => {
+    if (!t || typeof t.date !== 'string' || !t.date) return;
+    const m = map[t.date] || (map[t.date] = { total: 0, done: 0 });
+    m.total++;
+    if (t.done) m.done++;
+  });
+  return map;
+}
+
+// 生成 K 线数据：
+// - 每个自然日一根蜡烛；开盘 = 前一日完成值，收盘 = 当日完成值
+// - 最高 = max(开, 收, 当日计划数)，最低 = min(开, 收)，上影线顶端代表计划量
+// - 日线 = 当日完成；周线 = 近 7 日日均；月线 = 近 30 日日均（完成率口径则均为综合完成率）
+function buildKlineData(metric = 'count', days = KLINE_DAYS, end = new Date()) {
+  const map = getTodoStatsByDate();
+  const isRate = metric === 'rate';
+  const pct = (done, total) => total > 0 ? (done / total) * 100 : 0;
+  const windowStats = (endStr, n) => {
+    let total = 0, done = 0;
+    const d = new Date(endStr + 'T00:00:00');
+    for (let i = 0; i < n; i++) {
+      const s = map[formatDate(d)];
+      if (s) { total += s.total; done += s.done; }
+      d.setDate(d.getDate() - 1);
+    }
+    return { total, done };
+  };
+  const points = [];
+  let prevClose = null;
+  let hasAny = false;
+  const endDay = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - i);
+    const ds = formatDate(d);
+    const s = map[ds] || { total: 0, done: 0 };
+    const rate = pct(s.done, s.total);
+    const close = isRate ? rate : s.done;
+    const open = prevClose === null ? close : prevClose;
+    const plan = isRate ? (s.total > 0 ? 100 : 0) : s.total;
+    const high = Math.max(open, close, plan);
+    const low = Math.min(open, close);
+    const w7 = windowStats(ds, 7);
+    const w30 = windowStats(ds, 30);
+    const lineDay = close;
+    const lineWeek = isRate ? pct(w7.done, w7.total) : w7.done / 7;
+    const lineMonth = isRate ? pct(w30.done, w30.total) : w30.done / 30;
+    prevClose = close;
+    if (s.total > 0) hasAny = true;
+    points.push({
+      date: ds,
+      label: `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`,
+      total: s.total, done: s.done, rate, open, high, low, close,
+      lineDay, lineWeek, lineMonth
+    });
+  }
+  let yMax = 0;
+  points.forEach(p => { yMax = Math.max(yMax, p.high, p.lineDay, p.lineWeek, p.lineMonth); });
+  if (isRate) yMax = 100;
+  else {
+    yMax = Math.max(1, yMax);
+    const step = yMax <= 4 ? 1 : yMax <= 10 ? 2 : Math.ceil(yMax / 5);
+    yMax = Math.ceil(yMax / step) * step;
+  }
+  return { metric: isRate ? 'rate' : 'count', isRate, days, points, yMax, hasAny };
+}
+
+function formatKlineAxis(v, isRate) {
+  if (isRate) return Math.round(v) + '%';
+  return Number.isInteger(v) ? String(v) : (Math.round(v * 10) / 10).toString();
+}
+
+function formatKlineValue(v, isRate) {
+  if (isRate) return (Math.round(v * 10) / 10) + '%';
+  return (Math.round(v * 100) / 100).toString();
+}
+
+function drawKlineCanvas() {
+  const wrap = document.getElementById('kline-chart-wrap');
+  const canvas = document.getElementById('kline-canvas');
+  if (!wrap || !canvas) return;
+  const cssW = wrap.clientWidth, cssH = wrap.clientHeight;
+  if (cssW < 60 || cssH < 60) return;
+  const ctx = canvas.getContext && canvas.getContext('2d');
+  if (!ctx) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const bw = Math.round(cssW * dpr), bh = Math.round(cssH * dpr);
+  if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  wrap.classList.toggle('is-empty', !klineData || !klineData.hasAny);
+  const d = klineData;
+  if (!d || !d.points.length || !d.hasAny) return;
+
+  const padL = 42, padR = 12, padT = 14, padB = 26;
+  const plotW = cssW - padL - padR;
+  const plotH = cssH - padT - padB;
+  const y = v => padT + plotH * (1 - v / d.yMax);
+  const n = d.points.length;
+  const slot = plotW / n;
+  const cx = i => padL + slot * (i + 0.5);
+  const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+
+  // 横向网格 + 纵轴刻度
+  ctx.font = '11px ' + font;
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 1;
+  const ticks = 4;
+  for (let i = 0; i <= ticks; i++) {
+    const val = d.yMax * i / ticks;
+    const yy = Math.round(y(val)) + 0.5;
+    ctx.strokeStyle = i === 0 ? '#e2e8f0' : KLINE_COLORS.grid;
+    ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(cssW - padR, yy); ctx.stroke();
+    ctx.fillStyle = KLINE_COLORS.axis; ctx.textAlign = 'right';
+    ctx.fillText(formatKlineAxis(val, d.isRate), padL - 6, yy);
+  }
+
+  // 横轴日期（按可用宽度抽稀，避免重叠）
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = KLINE_COLORS.axis;
+  const maxLabels = Math.max(2, Math.floor(plotW / 62));
+  const every = Math.max(1, Math.ceil(n / maxLabels));
+  for (let i = 0; i < n; i++) {
+    const isLast = i === n - 1;
+    if (i % every !== 0 && !isLast) continue;
+    if (isLast && i % every !== 0 && (i % every) < every * 0.55) {
+      // 太靠近上一个刻度则跳过上一个刻度，避免文字重叠
+      const prev = i - (i % every);
+      // 上一刻度已经绘制，无法撤回，这里仅在间距足够时补画“今天”
+      if ((i - prev) * slot < 30) continue;
+    }
+    ctx.fillText(d.points[i].label, cx(i), padT + plotH + 8);
+  }
+
+  // 蜡烛
+  const cw = Math.max(3, Math.min(14, slot * 0.58));
+  d.points.forEach((p, i) => {
+    if (!p.total) return; // 当天没有任何任务记录时留空，不画蜡烛
+    const up = p.close > p.open, down = p.close < p.open;
+    const color = up ? KLINE_COLORS.up : down ? KLINE_COLORS.down : KLINE_COLORS.flat;
+    const x = Math.round(cx(i)) + 0.5;
+    const yHigh = y(p.high), yLow = y(p.low);
+    const bodyTop = Math.min(y(p.open), y(p.close));
+    const bodyBottom = Math.max(y(p.open), y(p.close));
+    ctx.strokeStyle = color; ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, yHigh); ctx.lineTo(x, bodyTop);
+    ctx.moveTo(x, bodyBottom); ctx.lineTo(x, yLow);
+    ctx.stroke();
+    ctx.fillStyle = color;
+    if (up || down) {
+      ctx.fillRect(x - 0.5 - cw / 2, bodyTop, cw, Math.max(1.5, bodyBottom - bodyTop));
+    } else {
+      ctx.fillRect(x - 0.5 - cw / 2, bodyTop - 0.75, cw, 1.5);
+    }
+  });
+
+  // 日 / 周 / 月三条均线
+  const drawLine = (key, color) => {
+    ctx.beginPath();
+    d.points.forEach((p, i) => {
+      const px = cx(i), py = y(p[key]);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.stroke();
+  };
+  drawLine('lineMonth', KLINE_COLORS.lineMonth);
+  drawLine('lineWeek', KLINE_COLORS.lineWeek);
+  drawLine('lineDay', KLINE_COLORS.lineDay);
+
+  // 悬浮十字线
+  if (klineHover >= 0 && klineHover < n) {
+    const x = Math.round(cx(klineHover)) + 0.5;
+    ctx.strokeStyle = KLINE_COLORS.crosshair; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+function hideKlineTooltip() {
+  klineHover = -1;
+  const tip = document.getElementById('kline-tooltip');
+  if (tip) tip.classList.remove('show');
+  drawKlineCanvas();
+}
+
+function handleKlineMove(e) {
+  if (!klineData || !klineData.hasAny) return;
+  const wrap = document.getElementById('kline-chart-wrap');
+  const canvas = document.getElementById('kline-canvas');
+  const tip = document.getElementById('kline-tooltip');
+  if (!wrap || !canvas || !tip) return;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const padL = 42, padR = 12;
+  const x = e.clientX - rect.left;
+  const plotW = rect.width - padL - padR;
+  if (x < padL || x > rect.width - padR || plotW <= 0) { hideKlineTooltip(); return; }
+  const d = klineData;
+  const n = d.points.length;
+  const idx = Math.max(0, Math.min(n - 1, Math.floor((x - padL) / (plotW / n))));
+  klineHover = idx;
+  drawKlineCanvas();
+
+  const p = d.points[idx];
+  const isRate = d.isRate;
+  const chg = p.close - p.open;
+  const chgCls = chg > 0 ? 'kt-up' : chg < 0 ? 'kt-down' : '';
+  const chgTxt = chg === 0 ? '持平' : (chg > 0 ? '+' : '') + formatKlineValue(chg, isRate);
+  const wd = ['日', '一', '二', '三', '四', '五', '六'][new Date(p.date + 'T00:00:00').getDay()];
+  const lineRow = (color, name, v) =>
+    `<div class="kt-row"><span><i style="display:inline-block;width:10px;height:3px;border-radius:2px;background:${color};vertical-align:middle;margin-right:6px"></i>${name}</span><b>${formatKlineValue(v, isRate)}</b></div>`;
+  tip.innerHTML =
+    `<div class="kt-title"><span>${p.date} 周${wd}</span><span class="${chgCls}">${chgTxt}</span></div>` +
+    `<div class="kt-row"><span>计划任务</span><b>${p.total} 项</b></div>` +
+    `<div class="kt-row"><span>完成任务</span><b>${p.done} 项</b></div>` +
+    `<div class="kt-row"><span>完成率</span><b>${p.rate.toFixed(1)}%</b></div>` +
+    `<div class="kt-row"><span>开盘 / 收盘</span><b>${formatKlineValue(p.open, isRate)} / ${formatKlineValue(p.close, isRate)}</b></div>` +
+    `<div class="kt-row"><span>最高 / 最低</span><b>${formatKlineValue(p.high, isRate)} / ${formatKlineValue(p.low, isRate)}</b></div>` +
+    `<div class="kt-lines">` +
+      lineRow(KLINE_COLORS.lineDay, '日线', p.lineDay) +
+      lineRow(KLINE_COLORS.lineWeek, '周线', p.lineWeek) +
+      lineRow(KLINE_COLORS.lineMonth, '月线', p.lineMonth) +
+    `</div>`;
+  tip.classList.add('show');
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  let left = x + 16;
+  if (left + tw > rect.width - 4) left = x - tw - 16;
+  left = Math.max(4, Math.min(left, rect.width - tw - 4));
+  let top = (e.clientY - rect.top) - th / 2;
+  top = Math.max(4, Math.min(top, rect.height - th - 4));
+  tip.style.left = Math.round(left) + 'px';
+  tip.style.top = Math.round(top) + 'px';
+}
+
+function renderKline() {
+  const canvas = document.getElementById('kline-canvas');
+  const emptyEl = document.getElementById('kline-empty');
+  if (!canvas) return;
+  document.querySelectorAll('.kline-seg-btn').forEach(btn => {
+    const active = btn.dataset.metric === klineMetric;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  klineData = buildKlineData(klineMetric, KLINE_DAYS);
+  klineHover = -1;
+  const tip = document.getElementById('kline-tooltip');
+  if (tip) tip.classList.remove('show');
+  if (emptyEl) emptyEl.hidden = klineData.hasAny;
+
+  const last = klineData.points[klineData.points.length - 1];
+  const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  if (last) {
+    setText('kline-l-day', formatKlineValue(last.lineDay, klineData.isRate));
+    setText('kline-l-week', formatKlineValue(last.lineWeek, klineData.isRate));
+    setText('kline-l-month', formatKlineValue(last.lineMonth, klineData.isRate));
+  }
+  const note = document.getElementById('kline-note');
+  if (note) {
+    note.textContent = klineData.isRate
+      ? '按待办所属日期归档 · 日线=当日完成率 · 周线=近7日综合完成率 · 月线=近30日综合完成率 · 上影线顶端=100%目标'
+      : '按待办所属日期归档 · 日线=当日完成数 · 周线=近7日日均完成数 · 月线=近30日日均完成数 · 上影线顶端=当日计划任务数';
+  }
+  drawKlineCanvas();
+}
+
+function setKlineMetric(metric) {
+  klineMetric = metric === 'rate' ? 'rate' : 'count';
+  renderKline();
+}
+
+function initKline() {
+  const wrap = document.getElementById('kline-chart-wrap');
+  const canvas = document.getElementById('kline-canvas');
+  if (!wrap || !canvas) return;
+  canvas.addEventListener('mousemove', handleKlineMove);
+  canvas.addEventListener('mouseleave', hideKlineTooltip);
+  canvas.addEventListener('touchstart', e => { if (e.touches[0]) handleKlineMove({ clientX: e.touches[0].clientX, clientY: e.touches[0].clientY }); }, { passive: true });
+  canvas.addEventListener('touchmove', e => { if (e.touches[0]) handleKlineMove({ clientX: e.touches[0].clientX, clientY: e.touches[0].clientY }); }, { passive: true });
+  canvas.addEventListener('touchend', hideKlineTooltip);
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => { if (klineData) drawKlineCanvas(); });
+    ro.observe(wrap);
+  }
 }
 
 // ================================================================
@@ -2352,7 +2654,7 @@ async function init() {
   const now = new Date();
   const wd = ['日','一','二','三','四','五','六'];
   document.getElementById('topbar-date').textContent = `${now.getFullYear()}年${now.getMonth()+1}月${now.getDate()}日 星期${wd[now.getDay()]}`;
-  initCalendar(); initHeatmap(); initDatePicker(); updateBadge(); renderDashboard();
+  initCalendar(); initHeatmap(); initDatePicker(); initKline(); updateBadge(); renderDashboard();
   bindKbTagEvents();
 
   // 页面隐藏/离开时把尚未触发的本地防抖写入立即落盘

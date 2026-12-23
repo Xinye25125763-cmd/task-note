@@ -87,6 +87,34 @@
     <div class="page active" id="page-dashboard" role="tabpanel">
       <div class="stats-grid" id="stats-grid"></div>
       <div class="dashboard-grid">
+        <div class="card kline-card">
+          <div class="card-header kline-header">
+            <h3><svg class="icon-svg" viewBox="0 0 24 24" style="color:var(--primary)"><line x1="8" y1="3" x2="8" y2="21"/><rect x="5.5" y="7" width="5" height="8" rx="1"/><line x1="16" y1="2" x2="16" y2="22"/><rect x="13.5" y="10" width="5" height="7" rx="1"/></svg> 日程 K 线</h3>
+            <div class="kline-controls">
+              <div class="kline-seg" role="group" aria-label="统计口径">
+                <button type="button" class="kline-seg-btn active" data-metric="count" onclick="setKlineMetric('count')">任务数量</button>
+                <button type="button" class="kline-seg-btn" data-metric="rate" onclick="setKlineMetric('rate')">完成率</button>
+              </div>
+            </div>
+          </div>
+          <div class="card-body kline-body">
+            <div class="kline-legend" id="kline-legend">
+              <span class="kline-legend-item"><i style="background:#6366f1"></i>日线 <b id="kline-l-day">—</b></span>
+              <span class="kline-legend-item"><i style="background:#f59e0b"></i>周线 <b id="kline-l-week">—</b></span>
+              <span class="kline-legend-item"><i style="background:#0ea5e9"></i>月线 <b id="kline-l-month">—</b></span>
+              <span class="kline-legend-sep">红涨 · 绿跌 · 上影线顶端 = 计划量</span>
+            </div>
+            <div class="kline-chart-wrap" id="kline-chart-wrap">
+              <canvas id="kline-canvas" aria-label="日程完成情况 K 线图" role="img"></canvas>
+              <div class="kline-tooltip" id="kline-tooltip" aria-hidden="true"></div>
+              <div class="kline-empty" id="kline-empty" hidden>
+                <strong>最近 30 天还没有待办记录</strong>
+                <span>去待办页添加任务并标记完成，这里就会生成你的日程 K 线</span>
+              </div>
+            </div>
+            <div class="kline-foot" id="kline-note">日线=当日完成数 · 周线=近7日日均完成数 · 月线=近30日日均完成数 · 上影线顶端=当日计划任务数</div>
+          </div>
+        </div>
         <div class="card">
           <div class="card-header"><h3><svg class="icon-svg" viewBox="0 0 24 24" style="color:var(--primary)"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg> 今日待办</h3><button class="btn btn-sm btn-ghost" onclick="switchPage('todo')">查看全部 →</button></div>
           <div class="card-body" id="today-todos"></div>
