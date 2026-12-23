@@ -116,7 +116,11 @@
   test('migrateData v2 -> v3 drops heatmap, fills note fields, fixes nextId', () => {
     const migrated = migrateData({
       version: 2,
-      todos: [{ id: 1, text: 'a', date: '2026-12-22', done: true }],
+      todos: [
+        { id: 1, text: 'a', date: '2026-12-22', done: true, duration: 0 },
+        { id: 3, text: 'b', date: '2026-12-22', duration: '45' },
+        { id: 4, text: 'c', date: '2026-12-22', duration: 99999 }
+      ],
       notes: [{ id: 2, title: 'n', content: '' }],
       okrs: [], categories: [],
       heatmap: { '2026-12-22': 5 },
@@ -124,6 +128,9 @@
     });
     eq(migrated.version, 3, 'version bumped');
     eq('heatmap' in migrated, false, 'heatmap removed');
+    eq(migrated.todos.find(t => t.id === 1).duration, null, 'zero/invalid duration cleared');
+    eq(migrated.todos.find(t => t.id === 3).duration, 45, 'string duration parsed to minutes');
+    eq(migrated.todos.find(t => t.id === 4).duration, 1440, 'duration capped at 24h per day');
     ok(Array.isArray(migrated.notes[0].tags), 'tags normalized');
     ok(typeof migrated.notes[0].updatedAt === 'string', 'updatedAt defaulted');
     ok(migrated.nextId >= 3, 'nextId larger than existing ids');
@@ -419,18 +426,24 @@
     eq(document.getElementById('edit-text').value, '原标题', 'text prefilled');
     eq(document.getElementById('edit-date').value, '2026-12-24', 'date prefilled');
     eq(document.getElementById('edit-time-h').value, '', 'no time => placeholder');
+    eq(document.getElementById('edit-duration').value, '', 'no duration => empty');
     document.getElementById('edit-text').value = '  新标题  ';
     document.getElementById('edit-date').value = '2026-12-26';
     document.getElementById('edit-time-h').value = '08';
     document.getElementById('edit-time-m').value = '05';
     document.getElementById('edit-time-s').value = '09';
+    document.getElementById('edit-duration').value = '1.5';
     editSelectFlag(2);
     saveEditedTodo();
     const t = data.todos[0];
     eq(t.text, '新标题', 'text saved and trimmed');
     eq(t.date, '2026-12-26', 'date saved');
     eq(t.time, '08:05:09', 'time saved to second');
+    eq(t.duration, 90, 'duration saved as minutes');
     eq(t.flag, 2, 'flag saved');
+    openEditTodo(901);
+    eq(document.getElementById('edit-duration').value, '1.5', 'duration prefilled in hours');
+    closeEditTodo();
     ok(!overlay.classList.contains('show'), 'edit modal closed after save');
     eq(editingTodoId, null, 'editing id cleared');
   });
@@ -453,7 +466,28 @@
     ok(document.getElementById('edit-overlay').classList.contains('show'), 'modal stays open on invalid text');
     ok(document.getElementById('edit-error').classList.contains('show'), 'error shown');
     eq(data.todos[0].text, '带时间', 'invalid save did not change data');
+    // 用时非法（超出 24 小时）拒绝保存
+    document.getElementById('edit-text').value = '带时间';
+    document.getElementById('edit-duration').value = '25';
+    saveEditedTodo();
+    ok(document.getElementById('edit-overlay').classList.contains('show'), 'modal stays open on invalid duration');
+    eq(data.todos[0].text, '带时间', 'invalid duration did not change data');
+    // 清除用时
+    document.getElementById('edit-duration').value = '';
     closeEditTodo();
+  });
+
+  test('duration helpers: parse hours to minutes and format badges', () => {
+    eq(parseDurationHours(''), null, 'empty => null');
+    eq(parseDurationHours('   '), null, 'blank => null');
+    eq(parseDurationHours('1.5'), 90, '1.5h => 90min');
+    eq(parseDurationHours('0'), null, '0h => null');
+    eq(parseDurationHours('30'), 1440, 'over 24h clamped to 1440min');
+    ok(Number.isNaN(parseDurationHours('-1')), 'negative rejected');
+    ok(Number.isNaN(parseDurationHours('abc')), 'non numeric rejected');
+    eq(formatDurationText(45), '45m', 'minutes only');
+    eq(formatDurationText(120), '2h', 'whole hours');
+    eq(formatDurationText(90), '1h30m', 'mix hours and minutes');
   });
 
   test('datetime picker: supports hour:minute:second and evening shortcut', () => {
@@ -501,11 +535,11 @@
   test('dashboard kline: candlesticks and day/week/month lines derive from todo counts', () => {
     const saved = data.todos;
     data.todos = [
-      { id: 9001, text: 'k1', date: '2026-12-21', done: true, flag: 4 },
-      { id: 9002, text: 'k2', date: '2026-12-21', done: false, flag: 4 },
-      { id: 9003, text: 'k3', date: '2026-12-22', done: true, flag: 4 },
-      { id: 9004, text: 'k4', date: '2026-12-22', done: true, flag: 4 },
-      { id: 9005, text: 'k5', date: '2026-12-23', done: false, flag: 4 }
+      { id: 9001, text: 'k1', date: '2026-12-21', done: true, flag: 4, duration: 90 },
+      { id: 9002, text: 'k2', date: '2026-12-21', done: false, flag: 4, duration: 30 },
+      { id: 9003, text: 'k3', date: '2026-12-22', done: true, flag: 4, duration: 180 },
+      { id: 9004, text: 'k4', date: '2026-12-22', done: true, flag: 4, duration: 600 },
+      { id: 9005, text: 'k5', date: '2026-12-23', done: false, flag: 4, duration: 960 }
     ];
     try {
       const d = buildKlineData('count', 30, new Date(2026, 11, 23));
@@ -531,17 +565,46 @@
       eq(p23.high, 2, 'high keeps max with plan/open');
       eq(p23.low, 0, 'low = 0 when close is 0');
 
-      const r = buildKlineData('rate', 30, new Date(2026, 11, 23));
-      eq(r.yMax, 100, 'rate axis fixed to 100%');
-      const r21 = r.points.find(p => p.date === '2026-12-21');
-      const r22 = r.points.find(p => p.date === '2026-12-22');
-      eq(r21.open, 0, 'rate open = previous idle day rate');
-      eq(r21.close, 50, 'rate = done / total');
-      eq(r21.high, 100, 'rate high reaches 100% plan target');
-      eq(r22.open, 50, 'rate open = previous rate');
-      eq(r22.close, 100, 'rate close = 100%');
-      ok(Math.abs(r22.lineWeek - 75) < 1e-9, 'weekly rolling rate = 3 done / 4 total up to that day');
-      ok(Math.abs(r22.lineMonth - 75) < 1e-9, 'monthly rolling rate = 3 done / 4 total up to that day');
+      // 工作时间口径（小时，单日封顶 24h）
+      const h = buildKlineData('duration', 30, new Date(2026, 11, 23));
+      eq(h.metric, 'duration', 'metric flag');
+      ok(h.hasAny, 'duration mode has data');
+      eq(h.points.length, 30, '30 daily buckets in duration mode');
+      const h21 = h.points.find(p => p.date === '2026-12-21');
+      const h22 = h.points.find(p => p.date === '2026-12-22');
+      const h23 = h.points.find(p => p.date === '2026-12-23');
+      eq(h21.open, 0, 'duration open = previous idle day (0h)');
+      eq(h21.close, 1.5, 'close = completed hours (90min)');
+      eq(h21.high, 2, 'high = planned hours (90+30min)');
+      eq(h21.low, 0, 'low = min(open, close)');
+      eq(h22.open, 1.5, 'open = previous close');
+      eq(h22.close, 13, 'close = completed hours (3h+10h)');
+      eq(h22.high, 13, 'high keeps planned=completed=13h');
+      eq(h22.low, 1.5, 'low = min(open, close)');
+      eq(h23.open, 13, 'open follows previous close');
+      eq(h23.close, 0, 'unfinished day closes at 0h');
+      eq(h23.high, 16, 'high = 16h planned on unfinished day');
+      eq(h23.low, 0, 'low = 0h');
+      eq(h22.lineDay, 13, 'day line = current completed hours');
+      ok(Math.abs(h22.lineWeek - 14.5 / 7) < 1e-9, 'week line = 7-day average completed hours');
+      ok(Math.abs(h22.lineMonth - 14.5 / 30) < 1e-9, 'month line = 30-day average completed hours');
+      eq(h.yMax, 16, 'duration axis rounded to 4h tier');
+
+      // 单日封顶 24 小时
+      const savedDur = data.todos;
+      try {
+        data.todos = [
+          { id: 9201, text: 'big1', date: '2026-12-23', done: true, duration: 1200 },
+          { id: 9202, text: 'big2', date: '2026-12-23', done: true, duration: 600 }
+        ];
+        const c = buildKlineData('duration', 7, new Date(2026, 11, 23));
+        const c23 = c.points.find(p => p.date === '2026-12-23');
+        eq(c23.close, 24, 'completed hours capped at 24h per day');
+        eq(c23.high, 24, 'high capped at 24h per day');
+        eq(c.yMax, 24, 'axis max stays at 24h');
+      } finally {
+        data.todos = savedDur;
+      }
     } finally {
       data.todos = saved;
     }
@@ -562,10 +625,16 @@
       ok(document.getElementById('kline-l-day').textContent !== '—', 'legend day line updated');
       ok(document.getElementById('kline-l-week').textContent !== '—', 'legend week line updated');
       ok(document.getElementById('kline-l-month').textContent !== '—', 'legend month line updated');
-      setKlineMetric('rate');
-      ok(document.querySelector('.kline-seg-btn[data-metric="rate"]').classList.contains('active'), 'rate button active');
+      setKlineMetric('duration');
+      ok(document.querySelector('.kline-seg-btn[data-metric="duration"]').classList.contains('active'), 'duration button active');
       ok(!document.querySelector('.kline-seg-btn[data-metric="count"]').classList.contains('active'), 'count button inactive');
-      ok(document.getElementById('kline-note').textContent.includes('完成率'), 'rate note shown');
+      ok(document.getElementById('kline-note').textContent.includes('工时'), 'duration note shown');
+      ok(document.getElementById('kline-note').textContent.includes('24h'), 'duration note mentions 24h cap');
+      ok(document.getElementById('kline-empty').hidden === false, 'duration mode without duration values shows empty hint');
+      data.todos[0].duration = 120;
+      renderKline();
+      ok(document.getElementById('kline-empty').hidden === true, 'duration mode with duration shows chart');
+      ok(document.getElementById('kline-l-day').textContent.endsWith('h'), 'legend uses hour unit');
       setKlineMetric('count');
       ok(document.getElementById('kline-note').textContent.includes('日均完成数'), 'count note restored');
     } finally {

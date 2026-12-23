@@ -93,7 +93,7 @@
             <div class="kline-controls">
               <div class="kline-seg" role="group" aria-label="统计口径">
                 <button type="button" class="kline-seg-btn active" data-metric="count" onclick="setKlineMetric('count')">任务数量</button>
-                <button type="button" class="kline-seg-btn" data-metric="rate" onclick="setKlineMetric('rate')">完成率</button>
+                <button type="button" class="kline-seg-btn" data-metric="duration" onclick="setKlineMetric('duration')">工作时间</button>
               </div>
             </div>
           </div>
@@ -102,7 +102,7 @@
               <span class="kline-legend-item"><i style="background:#6366f1"></i>日线 <b id="kline-l-day">—</b></span>
               <span class="kline-legend-item"><i style="background:#f59e0b"></i>周线 <b id="kline-l-week">—</b></span>
               <span class="kline-legend-item"><i style="background:#0ea5e9"></i>月线 <b id="kline-l-month">—</b></span>
-              <span class="kline-legend-sep">红涨 · 绿跌 · 上影线顶端 = 计划量</span>
+              <span class="kline-legend-sep">红涨 · 绿跌 · 上影线顶端 = 当日计划量（工时口径单日封顶 24h）</span>
             </div>
             <div class="kline-chart-wrap" id="kline-chart-wrap">
               <canvas id="kline-canvas" aria-label="日程完成情况 K 线图" role="img"></canvas>
@@ -170,6 +170,7 @@
           <div class="todo-input-area">
             <div class="todo-input-wrap">
               <input type="text" id="todo-input" placeholder="添加新的待办事项…" onkeydown="if(isSubmitEnter(event))addTodo()" aria-label="新增待办事项">
+              <input type="number" id="todo-duration" class="todo-duration-input" min="0" max="24" step="0.25" inputmode="decimal" placeholder="用时h" title="预计用时（小时，0–24，可填小数如 1.5）" aria-label="预计用时（小时）">
               <button class="todo-date-btn" id="todo-date-btn" onclick="toggleDatePicker(event)" title="选择日期" aria-label="选择日期">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><text x="12" y="18" text-anchor="middle" font-size="8" font-weight="700" fill="currentColor" stroke="none" id="date-btn-day"></text></svg>
               </button>
@@ -513,7 +514,7 @@
   <div class="edit-modal">
     <button type="button" class="auth-close" onclick="closeEditTodo()" aria-label="关闭编辑弹窗">×</button>
     <h2 id="edit-title">编辑待办</h2>
-    <p class="auth-subtitle">修改内容、日期时间或优先级</p>
+    <p class="auth-subtitle">修改内容、日期时间、用时或优先级</p>
     <div class="auth-field">
       <label for="edit-text">待办内容</label>
       <input type="text" id="edit-text" placeholder="待办内容" maxlength="200" autocomplete="off">
@@ -534,6 +535,10 @@
           <button type="button" class="edit-time-clear" onclick="editClearTime()" title="清除时间">清除</button>
         </div>
       </div>
+    </div>
+    <div class="auth-field">
+      <label for="edit-duration">用时（小时，单日上限 24）</label>
+      <input type="number" id="edit-duration" min="0" max="24" step="0.25" inputmode="decimal" placeholder="如 1.5 表示 1 小时 30 分，可留空" autocomplete="off">
     </div>
     <div class="auth-field">
       <label>优先级</label>

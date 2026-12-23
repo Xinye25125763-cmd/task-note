@@ -118,6 +118,12 @@ function migrateData(d) {
     if (!Number.isFinite(t.id)) t.id = 0; // 无效 id 会被下方 nextId 修正后重新分配前仍可显示
     t.flag = t.flag || 4;
     t.done = !!t.done;
+    // 用时统一存为分钟（0 < duration <= 1440，即单日上限 24 小时）；缺失/非法一律置空
+    if (t.duration == null || t.duration === '') t.duration = null;
+    else {
+      const dm = Math.round(Number(t.duration));
+      t.duration = Number.isFinite(dm) && dm > 0 ? Math.min(dm, 1440) : null;
+    }
     // 兼容旧数据：时间统一成 HH:MM:SS
     if (t.time != null && typeof t.time !== 'string') t.time = null;
     if (typeof t.time === 'string' && /^\d{1,2}:\d{2}$/.test(t.time)) t.time = t.time.padStart(5, '0') + ':00';
@@ -778,14 +784,16 @@ function renderDashboard() {
 
 // ================================================================
 //  DASHBOARD — 日程 K 线（日 / 周 / 月）
+//  口径：任务数量（count）｜工作时间（duration，小时，单日封顶 24h）
 // ================================================================
 const KLINE_DAYS = 30;
+const KLINE_MAX_DAY_MIN = 24 * 60; // 单日工时上限 24 小时
 const KLINE_COLORS = {
   up: '#e11d48', down: '#059669', flat: '#94a3b8',
   lineDay: '#6366f1', lineWeek: '#f59e0b', lineMonth: '#0ea5e9',
   grid: '#eef2f7', axis: '#94a3b8', crosshair: '#cbd5e1', target: '#c7d2fe'
 };
-let klineMetric = 'count'; // 'count' 任务数量 | 'rate' 完成率
+let klineMetric = 'count'; // 'count' 任务数量 | 'duration' 工作时间（小时，单日上限 24h）
 let klineHover = -1;
 let klineData = null;
 
@@ -793,30 +801,43 @@ function getTodoStatsByDate() {
   const map = {};
   (data.todos || []).forEach(t => {
     if (!t || typeof t.date !== 'string' || !t.date) return;
-    const m = map[t.date] || (map[t.date] = { total: 0, done: 0 });
+    const m = map[t.date] || (map[t.date] = { total: 0, done: 0, plannedMin: 0, doneMin: 0 });
     m.total++;
     if (t.done) m.done++;
+    const dur = Number(t.duration);
+    if (Number.isFinite(dur) && dur > 0) {
+      const d = Math.min(dur, KLINE_MAX_DAY_MIN);
+      m.plannedMin += d;
+      if (t.done) m.doneMin += d;
+    }
+  });
+  // 单日工时封顶 24 小时（计划与已完成分别封顶）
+  Object.keys(map).forEach(k => {
+    const m = map[k];
+    if (m.plannedMin > KLINE_MAX_DAY_MIN) m.plannedMin = KLINE_MAX_DAY_MIN;
+    if (m.doneMin > KLINE_MAX_DAY_MIN) m.doneMin = KLINE_MAX_DAY_MIN;
   });
   return map;
 }
 
 // 生成 K 线数据：
 // - 每个自然日一根蜡烛；开盘 = 前一日完成值，收盘 = 当日完成值
-// - 最高 = max(开, 收, 当日计划数)，最低 = min(开, 收)，上影线顶端代表计划量
-// - 日线 = 当日完成；周线 = 近 7 日日均；月线 = 近 30 日日均（完成率口径则均为综合完成率）
+// - 任务数量口径：收盘 = 当日完成数，上影线顶端 = max(开, 收, 当日计划任务数)
+// - 工作时间口径：收盘 = 当日已完成工时（h），上影线顶端 = max(开, 收, 当日计划工时)；单日均封顶 24h
+// - 最低 = min(开, 收)；日线 = 当日完成值，周线/月线 = 近 7 / 30 日日均完成值
 function buildKlineData(metric = 'count', days = KLINE_DAYS, end = new Date()) {
   const map = getTodoStatsByDate();
-  const isRate = metric === 'rate';
-  const pct = (done, total) => total > 0 ? (done / total) * 100 : 0;
-  const windowStats = (endStr, n) => {
-    let total = 0, done = 0;
+  const isDur = metric === 'duration';
+  const toHours = mins => Math.min(KLINE_MAX_DAY_MIN, mins) / 60;
+  const windowSum = (endStr, n) => {
+    let sum = 0;
     const d = new Date(endStr + 'T00:00:00');
     for (let i = 0; i < n; i++) {
       const s = map[formatDate(d)];
-      if (s) { total += s.total; done += s.done; }
+      if (s) sum += isDur ? toHours(s.doneMin) : s.done;
       d.setDate(d.getDate() - 1);
     }
-    return { total, done };
+    return sum;
   };
   const points = [];
   let prevClose = null;
@@ -825,45 +846,51 @@ function buildKlineData(metric = 'count', days = KLINE_DAYS, end = new Date()) {
   for (let i = days - 1; i >= 0; i--) {
     const d = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - i);
     const ds = formatDate(d);
-    const s = map[ds] || { total: 0, done: 0 };
-    const rate = pct(s.done, s.total);
-    const close = isRate ? rate : s.done;
+    const s = map[ds] || { total: 0, done: 0, plannedMin: 0, doneMin: 0 };
+    const doneH = toHours(s.doneMin);
+    const plannedH = toHours(s.plannedMin);
+    const close = isDur ? doneH : s.done;
     const open = prevClose === null ? close : prevClose;
-    const plan = isRate ? (s.total > 0 ? 100 : 0) : s.total;
+    const plan = isDur ? plannedH : s.total;
     const high = Math.max(open, close, plan);
     const low = Math.min(open, close);
-    const w7 = windowStats(ds, 7);
-    const w30 = windowStats(ds, 30);
     const lineDay = close;
-    const lineWeek = isRate ? pct(w7.done, w7.total) : w7.done / 7;
-    const lineMonth = isRate ? pct(w30.done, w30.total) : w30.done / 30;
+    const lineWeek = windowSum(ds, 7) / 7;
+    const lineMonth = windowSum(ds, 30) / 30;
     prevClose = close;
-    if (s.total > 0) hasAny = true;
+    if (isDur ? s.plannedMin > 0 : s.total > 0) hasAny = true;
     points.push({
       date: ds,
       label: `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`,
-      total: s.total, done: s.done, rate, open, high, low, close,
-      lineDay, lineWeek, lineMonth
+      total: s.total, done: s.done,
+      plannedMin: s.plannedMin, doneMin: s.doneMin,
+      plannedH, doneH,
+      open, high, low, close, lineDay, lineWeek, lineMonth
     });
   }
   let yMax = 0;
   points.forEach(p => { yMax = Math.max(yMax, p.high, p.lineDay, p.lineWeek, p.lineMonth); });
-  if (isRate) yMax = 100;
-  else {
+  if (isDur) {
+    // 工时口径 y 轴封顶 24h，按 4h 一档取整（4/8/12/16/20/24）
+    yMax = [4, 8, 12, 16, 20, 24].find(v => v >= yMax - 1e-9) || 24;
+  } else {
     yMax = Math.max(1, yMax);
     const step = yMax <= 4 ? 1 : yMax <= 10 ? 2 : Math.ceil(yMax / 5);
     yMax = Math.ceil(yMax / step) * step;
   }
-  return { metric: isRate ? 'rate' : 'count', isRate, days, points, yMax, hasAny };
+  return { metric: isDur ? 'duration' : 'count', isDur, days, points, yMax, hasAny };
 }
 
-function formatKlineAxis(v, isRate) {
-  if (isRate) return Math.round(v) + '%';
+function formatKlineAxis(v, metric) {
+  if (metric === 'duration') {
+    const n = Math.round(v * 10) / 10;
+    return (Number.isInteger(n) ? String(n) : n.toFixed(1)) + 'h';
+  }
   return Number.isInteger(v) ? String(v) : (Math.round(v * 10) / 10).toString();
 }
 
-function formatKlineValue(v, isRate) {
-  if (isRate) return (Math.round(v * 10) / 10) + '%';
+function formatKlineValue(v, metric) {
+  if (metric === 'duration') return (Math.round(v * 10) / 10) + 'h';
   return (Math.round(v * 100) / 100).toString();
 }
 
@@ -904,7 +931,7 @@ function drawKlineCanvas() {
     ctx.strokeStyle = i === 0 ? '#e2e8f0' : KLINE_COLORS.grid;
     ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(cssW - padR, yy); ctx.stroke();
     ctx.fillStyle = KLINE_COLORS.axis; ctx.textAlign = 'right';
-    ctx.fillText(formatKlineAxis(val, d.isRate), padL - 6, yy);
+    ctx.fillText(formatKlineAxis(val, d.metric), padL - 6, yy);
   }
 
   // 横轴日期（按可用宽度抽稀，避免重叠）
@@ -915,9 +942,7 @@ function drawKlineCanvas() {
     const isLast = i === n - 1;
     if (i % every !== 0 && !isLast) continue;
     if (isLast && i % every !== 0 && (i % every) < every * 0.55) {
-      // 太靠近上一个刻度则跳过上一个刻度，避免文字重叠
       const prev = i - (i % every);
-      // 上一刻度已经绘制，无法撤回，这里仅在间距足够时补画“今天”
       if ((i - prev) * slot < 30) continue;
     }
     ctx.fillText(d.points[i].label, cx(i), padT + plotH + 8);
@@ -926,7 +951,8 @@ function drawKlineCanvas() {
   // 蜡烛
   const cw = Math.max(3, Math.min(14, slot * 0.58));
   d.points.forEach((p, i) => {
-    if (!p.total) return; // 当天没有任何任务记录时留空，不画蜡烛
+    const hasRec = d.isDur ? p.plannedMin > 0 : p.total > 0;
+    if (!hasRec) return; // 当天没有任何记录（无任务 / 无工时）时留空，不画蜡烛
     const up = p.close > p.open, down = p.close < p.open;
     const color = up ? KLINE_COLORS.up : down ? KLINE_COLORS.down : KLINE_COLORS.flat;
     const x = Math.round(cx(i)) + 0.5;
@@ -946,7 +972,7 @@ function drawKlineCanvas() {
     }
   });
 
-  // 日 / 周 / 月三条均线
+  // 日 / 周 / 月三条线
   const drawLine = (key, color) => {
     ctx.beginPath();
     d.points.forEach((p, i) => {
@@ -995,20 +1021,25 @@ function handleKlineMove(e) {
   drawKlineCanvas();
 
   const p = d.points[idx];
-  const isRate = d.isRate;
+  const metric = d.metric;
   const chg = p.close - p.open;
   const chgCls = chg > 0 ? 'kt-up' : chg < 0 ? 'kt-down' : '';
-  const chgTxt = chg === 0 ? '持平' : (chg > 0 ? '+' : '') + formatKlineValue(chg, isRate);
+  const chgTxt = chg === 0 ? '持平' : (chg > 0 ? '+' : '') + formatKlineValue(chg, metric);
   const wd = ['日', '一', '二', '三', '四', '五', '六'][new Date(p.date + 'T00:00:00').getDay()];
   const lineRow = (color, name, v) =>
-    `<div class="kt-row"><span><i style="display:inline-block;width:10px;height:3px;border-radius:2px;background:${color};vertical-align:middle;margin-right:6px"></i>${name}</span><b>${formatKlineValue(v, isRate)}</b></div>`;
+    `<div class="kt-row"><span><i style="display:inline-block;width:10px;height:3px;border-radius:2px;background:${color};vertical-align:middle;margin-right:6px"></i>${name}</span><b>${formatKlineValue(v, metric)}</b></div>`;
+  const detailRows = d.isDur
+    ? `<div class="kt-row"><span>计划工时</span><b>${p.plannedH.toFixed(2)}h</b></div>` +
+      `<div class="kt-row"><span>已完成工时</span><b>${p.doneH.toFixed(2)}h</b></div>` +
+      `<div class="kt-row"><span>任务进度</span><b>${p.done} / ${p.total} 项</b></div>`
+    : `<div class="kt-row"><span>计划任务</span><b>${p.total} 项</b></div>` +
+      `<div class="kt-row"><span>完成任务</span><b>${p.done} 项</b></div>` +
+      `<div class="kt-row"><span>完成率</span><b>${p.total ? (p.done / p.total * 100).toFixed(1) : '0.0'}%</b></div>`;
   tip.innerHTML =
     `<div class="kt-title"><span>${p.date} 周${wd}</span><span class="${chgCls}">${chgTxt}</span></div>` +
-    `<div class="kt-row"><span>计划任务</span><b>${p.total} 项</b></div>` +
-    `<div class="kt-row"><span>完成任务</span><b>${p.done} 项</b></div>` +
-    `<div class="kt-row"><span>完成率</span><b>${p.rate.toFixed(1)}%</b></div>` +
-    `<div class="kt-row"><span>开盘 / 收盘</span><b>${formatKlineValue(p.open, isRate)} / ${formatKlineValue(p.close, isRate)}</b></div>` +
-    `<div class="kt-row"><span>最高 / 最低</span><b>${formatKlineValue(p.high, isRate)} / ${formatKlineValue(p.low, isRate)}</b></div>` +
+    detailRows +
+    `<div class="kt-row"><span>开盘 / 收盘</span><b>${formatKlineValue(p.open, metric)} / ${formatKlineValue(p.close, metric)}</b></div>` +
+    `<div class="kt-row"><span>最高 / 最低</span><b>${formatKlineValue(p.high, metric)} / ${formatKlineValue(p.low, metric)}</b></div>` +
     `<div class="kt-lines">` +
       lineRow(KLINE_COLORS.lineDay, '日线', p.lineDay) +
       lineRow(KLINE_COLORS.lineWeek, '周线', p.lineWeek) +
@@ -1025,6 +1056,20 @@ function handleKlineMove(e) {
   tip.style.top = Math.round(top) + 'px';
 }
 
+function setKlineEmptyContent(metric) {
+  const emptyEl = document.getElementById('kline-empty');
+  if (!emptyEl) return;
+  const strong = emptyEl.querySelector('strong');
+  const span = emptyEl.querySelector('span');
+  if (metric === 'duration') {
+    if (strong) strong.textContent = '最近 30 天还没有工时记录';
+    if (span) span.textContent = '在添加或编辑待办时填写「用时（小时）」并标记完成，这里就会生成你的工时 K 线';
+  } else {
+    if (strong) strong.textContent = '最近 30 天还没有待办记录';
+    if (span) span.textContent = '去待办页添加任务并标记完成，这里就会生成你的日程 K 线';
+  }
+}
+
 function renderKline() {
   const canvas = document.getElementById('kline-canvas');
   const emptyEl = document.getElementById('kline-empty');
@@ -1038,26 +1083,28 @@ function renderKline() {
   klineHover = -1;
   const tip = document.getElementById('kline-tooltip');
   if (tip) tip.classList.remove('show');
+  setKlineEmptyContent(klineData.metric);
   if (emptyEl) emptyEl.hidden = klineData.hasAny;
 
+  const metric = klineData.metric;
   const last = klineData.points[klineData.points.length - 1];
   const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
   if (last) {
-    setText('kline-l-day', formatKlineValue(last.lineDay, klineData.isRate));
-    setText('kline-l-week', formatKlineValue(last.lineWeek, klineData.isRate));
-    setText('kline-l-month', formatKlineValue(last.lineMonth, klineData.isRate));
+    setText('kline-l-day', formatKlineValue(last.lineDay, metric));
+    setText('kline-l-week', formatKlineValue(last.lineWeek, metric));
+    setText('kline-l-month', formatKlineValue(last.lineMonth, metric));
   }
   const note = document.getElementById('kline-note');
   if (note) {
-    note.textContent = klineData.isRate
-      ? '按待办所属日期归档 · 日线=当日完成率 · 周线=近7日综合完成率 · 月线=近30日综合完成率 · 上影线顶端=100%目标'
+    note.textContent = metric === 'duration'
+      ? '按待办所属日期与用时归档 · 单日封顶 24h · 日线=当日完成工时 · 周线=近7日日均工时 · 月线=近30日日均工时 · 上影线顶端=当日计划工时'
       : '按待办所属日期归档 · 日线=当日完成数 · 周线=近7日日均完成数 · 月线=近30日日均完成数 · 上影线顶端=当日计划任务数';
   }
   drawKlineCanvas();
 }
 
 function setKlineMetric(metric) {
-  klineMetric = metric === 'rate' ? 'rate' : 'count';
+  klineMetric = metric === 'duration' ? 'duration' : 'count';
   renderKline();
 }
 
@@ -1466,6 +1513,8 @@ function openEditTodo(id, e) {
   document.getElementById('edit-text').value = t.text || '';
   document.getElementById('edit-date').value = /^\d{4}-\d{2}-\d{2}$/.test(t.date || '') ? t.date : today();
   editSetTime(t.time || null);
+  const editDur = document.getElementById('edit-duration');
+  if (editDur) editDur.value = t.duration ? String(Math.round(t.duration / 60 * 100) / 100) : '';
   editSelectFlag(t.flag || 4);
   const errEl = document.getElementById('edit-error');
   errEl.textContent = ''; errEl.classList.remove('show', 'success');
@@ -1503,9 +1552,22 @@ function saveEditedTodo() {
     time = vals.join(':');
   }
 
+  const durEl = document.getElementById('edit-duration');
+  let durParsed = null;
+  if (durEl && durEl.value.trim() !== '') {
+    const durNum = Number(durEl.value);
+    if (!Number.isFinite(durNum) || durNum < 0 || durNum > 24) {
+      showErr('用时请填 0–24 之间的数字（单日上限 24 小时）');
+      durEl.focus();
+      return;
+    }
+    durParsed = parseDurationHours(durEl.value);
+  }
+
   t.text = text;
   t.date = date;
   t.time = time;
+  t.duration = durParsed;
   t.flag = editFlag || 4;
   saveData();
   closeEditTodo();
@@ -1513,18 +1575,49 @@ function saveEditedTodo() {
   showToast('待办已更新', 'success');
 }
 
+function parseDurationHours(raw) {
+  // 输入单位为小时（可带小数），存储为分钟；空 → null，非法 → NaN
+  if (raw == null) return null;
+  const str = String(raw).trim();
+  if (str === '') return null;
+  const h = Number(str);
+  if (!Number.isFinite(h) || h < 0) return NaN;
+  const mins = Math.round(Math.min(h, 24) * 60);
+  return mins > 0 ? mins : null;
+}
+
+function formatDurationText(mins) {
+  if (!mins) return '';
+  const h = Math.floor(mins / 60), m = mins % 60;
+  if (!h) return m + 'm';
+  return m ? h + 'h' + m + 'm' : h + 'h';
+}
+
 function addTodo() {
   const input = document.getElementById('todo-input');
   const text = input.value.trim();
   if (!text) return;
+  const durInput = document.getElementById('todo-duration');
+  let duration = null;
+  if (durInput) {
+    const parsed = parseDurationHours(durInput.value);
+    if (Number.isNaN(parsed)) {
+      showToast('用时请填 0–24 之间的数字（小时）', 'error');
+      durInput.focus();
+      return;
+    }
+    duration = parsed;
+  }
   const todayStr = today();
   const todoDate = dpSelectedDate || todayStr;
   data.todos.push({
     id: genId(), text, flag: currentFlag,
     date: todoDate, time: dpSelectedTime || null,
+    duration,
     done: false, createdAt: new Date().toISOString()
   });
-  saveData(); input.value = ''; selectFlag(4); dpClear(); renderTodos(); updateBadge();
+  saveData(); input.value = ''; if (durInput) durInput.value = '';
+  selectFlag(4); dpClear(); renderTodos(); updateBadge();
 }
 
 function toggleTodo(id) {
@@ -1572,6 +1665,7 @@ function renderTodoItem(t) {
     <span class="todo-meta">
       <span class="todo-date${isOverdue?' overdue':''}">${escHtml(t.date)}</span>
       ${t.time ? `<span class="todo-time">${escHtml(t.time)}</span>` : ''}
+      ${t.duration ? `<span class="todo-duration">${escHtml(formatDurationText(t.duration))}</span>` : ''}
     </span>
     <button type="button" class="todo-edit" onclick="openEditTodo(${t.id}, event)" aria-label="编辑待办" title="编辑">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
