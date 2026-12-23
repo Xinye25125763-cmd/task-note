@@ -343,7 +343,7 @@ async function handleAuth() {
   const btn = document.getElementById('auth-submit');
 
   if (!email || !password) { setAuthMessage('请填写邮箱和密码'); return; }
-  if (password.length < 6) { setAuthMessage('密码至少 6 位'); return; }
+  if (password.length < 8) { setAuthMessage('密码至少 8 位'); return; }
 
   if (authMode === 'register') {
     const confirm = document.getElementById('auth-confirm').value;
