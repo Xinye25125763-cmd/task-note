@@ -476,6 +476,28 @@
     dpClear();
   });
 
+  test('date picker: fixed layer stays inside viewport and footer/time reachable', () => {
+    switchPage('todo');
+    dpClear();
+    toggleDatePicker({ stopPropagation() {}, preventDefault() {} });
+    const dp = document.getElementById('todo-datepicker');
+    ok(dp.classList.contains('open'), 'picker should open');
+    ok(dp.parentElement === document.body, 'picker attaches to body to escape overflow clipping');
+    ok(getComputedStyle(dp).position === 'fixed', 'picker uses fixed positioning');
+    toggleDpTimeInput({ stopPropagation() {} });
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const r = dp.getBoundingClientRect();
+    ok(r.top >= 0 && r.bottom <= vh + 0.5, 'picker fits vertically: ' + Math.round(r.top) + '..' + Math.round(r.bottom) + ' / ' + vh);
+    ok(r.left >= 0 && r.right <= vw + 0.5, 'picker fits horizontally: ' + Math.round(r.left) + '..' + Math.round(r.right) + ' / ' + vw);
+    const confirm = dp.querySelector('.dp-btn-confirm').getBoundingClientRect();
+    ok(confirm.top >= 0 && confirm.bottom <= vh + 0.5, 'confirm button visible inside viewport');
+    document.getElementById('dp-time-panel').scrollIntoView({ block: 'nearest' });
+    const tp = document.getElementById('dp-time-panel').getBoundingClientRect();
+    ok(tp.bottom <= vh + 0.5 && tp.top >= r.top - 1, 'time panel reachable by scrolling inside picker');
+    dpClear();
+    switchPage('dashboard');
+  });
+
   const summary = 'SUMMARY pass=' + (results.length - failed) + ' fail=' + failed;
   const pre = document.createElement('pre');
   pre.id = 'test-output';

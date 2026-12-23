@@ -76,6 +76,7 @@ const harness = indexHtml
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tasknote-smoke-'));
 const harnessPath = path.join(tmpDir, 'harness.html');
 fs.writeFileSync(harnessPath, harness, 'utf8');
+fs.copyFileSync(path.join(root, 'style.css'), path.join(tmpDir, 'style.css'));
 
 const candidates = [
   process.env.CHROME_PATH,

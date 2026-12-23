@@ -829,6 +829,9 @@ function initDatePicker() {
   dpMonth = n.getMonth();
   updateDateBtnDay();
   initDpTimeSelects();
+  // 日期弹层挂到 body 下并以 fixed 定位，避免被父容器 overflow 裁剪
+  const dp = document.getElementById('todo-datepicker');
+  if (dp && dp.parentElement !== document.body) document.body.appendChild(dp);
 }
 
 function pad2(n) { return String(n).padStart(2, '0'); }
@@ -885,6 +888,7 @@ function toggleDpTimeInput(e) {
   }
   panel.style.display = willOpen ? '' : 'none';
   if (row) row.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  positionDatePicker();
 }
 
 function dpClearTime() {
@@ -894,7 +898,47 @@ function dpClearTime() {
   if (panel) panel.style.display = 'none';
   const row = document.getElementById('dp-time-row');
   if (row) row.setAttribute('aria-expanded', 'false');
+  positionDatePicker();
 }
+
+// 按视口可用空间给日期弹层定位：优先向下展开，下方不够且上方更宽裕时上翻；
+// 始终把弹层限制在视口内（超出时内部滚动），避免被父容器裁剪而看不到时间/确定按钮。
+function positionDatePicker() {
+  const dp = document.getElementById('todo-datepicker');
+  if (!dp || !dp.classList.contains('open')) return;
+  const anchor = document.getElementById('todo-date-btn');
+  if (!anchor) return;
+  const r = anchor.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const gap = 6, margin = 8;
+  const width = Math.max(240, Math.min(320, vw - margin * 2));
+  dp.style.width = width + 'px';
+  dp.style.maxHeight = 'none';
+  const natural = dp.scrollHeight;
+  let left = r.right - width;
+  left = Math.max(margin, Math.min(left, vw - width - margin));
+  const below = vh - r.bottom - gap - margin;
+  const above = r.top - gap - margin;
+  let top, maxH;
+  if (natural <= below || below >= above) {
+    top = r.bottom + gap;
+    maxH = Math.max(below, 120);
+  } else {
+    maxH = Math.max(above, 120);
+    top = Math.max(margin, r.top - gap - Math.min(natural, maxH));
+  }
+  dp.style.left = Math.round(left) + 'px';
+  dp.style.top = Math.round(top) + 'px';
+  dp.style.maxHeight = Math.round(Math.min(maxH, vh - margin * 2)) + 'px';
+}
+
+// 视口尺寸/页面滚动变化时保持弹层贴住输入框
+window.addEventListener('resize', positionDatePicker);
+document.addEventListener('scroll', (e) => {
+  if (e.target && e.target.closest && e.target.closest('#todo-datepicker')) return;
+  positionDatePicker();
+}, true);
 
 function updateDateBtnDay() {
   const el = document.getElementById('date-btn-day');
@@ -915,6 +959,7 @@ function toggleDatePicker(e) {
     if (tp) tp.style.display = 'none';
     const tr = document.getElementById('dp-time-row');
     if (tr) tr.setAttribute('aria-expanded', 'false');
+    positionDatePicker();
   }
 }
 
@@ -931,6 +976,7 @@ function switchDpTab(tab) {
     if (!dpPeriodEnd) document.getElementById('dp-period-end').value = todayStr;
     else document.getElementById('dp-period-end').value = dpPeriodEnd;
   }
+  positionDatePicker();
 }
 
 function dpChangeMonth(delta) {
@@ -1015,6 +1061,7 @@ function renderDpCalendar() {
     html += `<button class="dp-day other-month${sel}" onclick="dpSelectDay('${ds}')">${d}</button>`;
   }
   container.innerHTML = html;
+  positionDatePicker();
 }
 
 function dpSelectDay(dateStr) {
@@ -1054,7 +1101,7 @@ document.addEventListener('click', e => {
 const pop = document.getElementById('flag-popover');
 const dp = document.getElementById('todo-datepicker');
 if (pop && !e.target.closest('.todo-input-wrap')) pop.classList.remove('open');
-if (dp && !e.target.closest('.todo-input-wrap')) dp.classList.remove('open');
+if (dp && !e.target.closest('.todo-input-wrap') && !e.target.closest('#todo-datepicker')) dp.classList.remove('open');
 });
 
 // ================================================================
