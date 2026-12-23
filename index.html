@@ -480,6 +480,50 @@
   </div>
 </div>
 
+<!-- Todo Edit Modal -->
+<div class="edit-overlay" id="edit-overlay" role="dialog" aria-modal="true" aria-labelledby="edit-title">
+  <div class="edit-modal">
+    <button type="button" class="auth-close" onclick="closeEditTodo()" aria-label="关闭编辑弹窗">×</button>
+    <h2 id="edit-title">编辑待办</h2>
+    <p class="auth-subtitle">修改内容、日期时间或优先级</p>
+    <div class="auth-field">
+      <label for="edit-text">待办内容</label>
+      <input type="text" id="edit-text" placeholder="待办内容" maxlength="200" autocomplete="off">
+    </div>
+    <div class="edit-datetime">
+      <div class="auth-field">
+        <label for="edit-date">日期</label>
+        <input type="date" id="edit-date">
+      </div>
+      <div class="auth-field">
+        <label for="edit-time-h">时间（时:分:秒）</label>
+        <div class="edit-time-row">
+          <select id="edit-time-h" aria-label="时" onchange="editOnTimeChange()"></select>
+          <span class="edit-time-sep">:</span>
+          <select id="edit-time-m" aria-label="分" onchange="editOnTimeChange()"></select>
+          <span class="edit-time-sep">:</span>
+          <select id="edit-time-s" aria-label="秒" onchange="editOnTimeChange()"></select>
+          <button type="button" class="edit-time-clear" onclick="editClearTime()" title="清除时间">清除</button>
+        </div>
+      </div>
+    </div>
+    <div class="auth-field">
+      <label>优先级</label>
+      <div class="edit-flag-row" id="edit-flag-row" role="group" aria-label="优先级">
+        <button type="button" class="edit-flag-opt" data-priority="1" onclick="editSelectFlag(1)">高</button>
+        <button type="button" class="edit-flag-opt" data-priority="2" onclick="editSelectFlag(2)">中</button>
+        <button type="button" class="edit-flag-opt" data-priority="3" onclick="editSelectFlag(3)">低</button>
+        <button type="button" class="edit-flag-opt" data-priority="4" onclick="editSelectFlag(4)">无</button>
+      </div>
+    </div>
+    <div class="auth-error" id="edit-error" role="alert"></div>
+    <div class="edit-actions">
+      <button type="button" class="edit-btn edit-btn-cancel" onclick="closeEditTodo()">取消</button>
+      <button type="button" class="edit-btn edit-btn-save" onclick="saveEditedTodo()">保存</button>
+    </div>
+  </div>
+</div>
+
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="app.js"></script>
 </body>

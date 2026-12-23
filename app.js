@@ -484,6 +484,32 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!currentUser || authSyncing) return;
     if (cloudDirty || syncEl.classList.contains('error')) runAuthSync({ announce: false });
   });
+
+  // 编辑待办弹窗：点击遮罩 / Esc 关闭，Tab 焦点陷阱，回车保存
+  const editOverlay = document.getElementById('edit-overlay');
+  if (editOverlay) {
+    editOverlay.addEventListener('click', (e) => {
+      if (e.target === editOverlay) closeEditTodo();
+    });
+    editOverlay.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); closeEditTodo(); return; }
+      if (e.key !== 'Tab') return;
+      const focusables = Array.from(editOverlay.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled])'
+      )).filter(el => el.offsetParent !== null);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    });
+    document.getElementById('edit-text').addEventListener('keydown', (e) => {
+      if (isSubmitEnter(e)) { e.preventDefault(); saveEditedTodo(); }
+    });
+    document.getElementById('edit-date').addEventListener('keydown', (e) => {
+      if (isSubmitEnter(e)) { e.preventDefault(); saveEditedTodo(); }
+    });
+  }
 });
 
 // ================================================================
@@ -1031,6 +1057,113 @@ if (pop && !e.target.closest('.todo-input-wrap')) pop.classList.remove('open');
 if (dp && !e.target.closest('.todo-input-wrap')) dp.classList.remove('open');
 });
 
+// ================================================================
+//  编辑待办
+// ================================================================
+let editingTodoId = null;
+let editFlag = 4;
+
+function initEditTimeSelects() {
+  const fill = (id, max) => {
+    const el = document.getElementById(id);
+    if (!el || el.options.length) return;
+    let html = '<option value="">--</option>';
+    for (let i = 0; i <= max; i++) { const v = pad2(i); html += `<option value="${v}">${v}</option>`; }
+    el.innerHTML = html;
+  };
+  fill('edit-time-h', 23); fill('edit-time-m', 59); fill('edit-time-s', 59);
+}
+
+function editSetTime(time) {
+  initEditTimeSelects();
+  const ok = typeof time === 'string' && /^\d{2}:\d{2}:\d{2}$/.test(time);
+  const parts = ok ? time.split(':') : ['', '', ''];
+  document.getElementById('edit-time-h').value = parts[0];
+  document.getElementById('edit-time-m').value = parts[1];
+  document.getElementById('edit-time-s').value = parts[2];
+}
+
+function editOnTimeChange() {
+  const hEl = document.getElementById('edit-time-h');
+  const mEl = document.getElementById('edit-time-m');
+  const sEl = document.getElementById('edit-time-s');
+  const h = hEl.value, m = mEl.value, s = sEl.value;
+  if (h || m || s) {
+    if (!h) hEl.value = '00';
+    if (!m) mEl.value = '00';
+    if (!s) sEl.value = '00';
+  }
+}
+
+function editClearTime() {
+  document.getElementById('edit-time-h').value = '';
+  document.getElementById('edit-time-m').value = '';
+  document.getElementById('edit-time-s').value = '';
+}
+
+function editSelectFlag(f) {
+  editFlag = f || 4;
+  document.querySelectorAll('#edit-flag-row .edit-flag-opt').forEach(btn => {
+    btn.classList.toggle('active', Number(btn.dataset.priority) === editFlag);
+    btn.setAttribute('aria-pressed', Number(btn.dataset.priority) === editFlag ? 'true' : 'false');
+  });
+}
+
+function openEditTodo(id, e) {
+  if (e) e.stopPropagation();
+  const t = data.todos.find(x => x.id === id);
+  if (!t) return;
+  editingTodoId = id;
+  document.getElementById('edit-text').value = t.text || '';
+  document.getElementById('edit-date').value = /^\d{4}-\d{2}-\d{2}$/.test(t.date || '') ? t.date : today();
+  editSetTime(t.time || null);
+  editSelectFlag(t.flag || 4);
+  const errEl = document.getElementById('edit-error');
+  errEl.textContent = ''; errEl.classList.remove('show', 'success');
+  document.getElementById('edit-overlay').classList.add('show');
+  setTimeout(() => {
+    const inp = document.getElementById('edit-text');
+    if (editingTodoId === id) { inp.focus(); inp.select(); }
+  }, 30);
+}
+
+function closeEditTodo() {
+  const overlay = document.getElementById('edit-overlay');
+  if (overlay) overlay.classList.remove('show');
+  editingTodoId = null;
+}
+
+function saveEditedTodo() {
+  const t = data.todos.find(x => x.id === editingTodoId);
+  if (!t) { closeEditTodo(); return; }
+  const errEl = document.getElementById('edit-error');
+  const showErr = msg => { errEl.textContent = msg; errEl.classList.add('show'); errEl.classList.remove('success'); };
+
+  const text = document.getElementById('edit-text').value.trim();
+  const date = document.getElementById('edit-date').value;
+  if (!text) { showErr('请填写待办内容'); document.getElementById('edit-text').focus(); return; }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(new Date(date + 'T00:00:00').getTime())) { showErr('请选择有效日期'); document.getElementById('edit-date').focus(); return; }
+
+  const h = document.getElementById('edit-time-h').value;
+  const m = document.getElementById('edit-time-m').value;
+  const s = document.getElementById('edit-time-s').value;
+  let time = null;
+  if (h || m || s) {
+    const vals = [h || '00', m || '00', s || '00'];
+    if (+vals[0] > 23 || +vals[1] > 59 || +vals[2] > 59) { showErr('时间格式不正确'); return; }
+    time = vals.join(':');
+  }
+
+  t.text = text;
+  t.date = date;
+  t.time = time;
+  t.flag = editFlag || 4;
+  saveData();
+  closeEditTodo();
+  refreshCurrentPage();
+  showToast('待办已更新', 'success');
+}
+
 function addTodo() {
   const input = document.getElementById('todo-input');
   const text = input.value.trim();
@@ -1088,8 +1221,12 @@ function renderTodoItem(t) {
     <span class="todo-text">${escHtml(t.text)}</span>
     <span class="todo-flag-icon">${renderFlagIcon(t.flag)}</span>
     <span class="todo-meta">
-      <span class="todo-date${isOverdue?' overdue':''}">${escHtml(t.date)}${t.time ? ' ' + escHtml(t.time) : ''}</span>
+      <span class="todo-date${isOverdue?' overdue':''}">${escHtml(t.date)}</span>
+      ${t.time ? `<span class="todo-time">${escHtml(t.time)}</span>` : ''}
     </span>
+    <button type="button" class="todo-edit" onclick="openEditTodo(${t.id}, event)" aria-label="编辑待办" title="编辑">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+    </button>
     <button class="todo-delete" onclick="deleteTodo(${t.id})" aria-label="删除待办" title="删除">×</button>
   </div>`;
 }

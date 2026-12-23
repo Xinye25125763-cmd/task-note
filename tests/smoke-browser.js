@@ -407,6 +407,75 @@
     ok(document.getElementById('toast-container').textContent.includes('已退出登录'), 'logout toast');
   });
 
+  // ---------- 待办编辑与时间精确到秒 ----------
+  test('todo edit: modal loads current values and saves text/date/time/flag', () => {
+    resetSyncEnv();
+    currentUser = null;
+    data = getDefaultData();
+    data.todos = [baseTodo(901, '原标题', '2026-12-24', false, 4)];
+    openEditTodo(901);
+    const overlay = document.getElementById('edit-overlay');
+    ok(overlay.classList.contains('show'), 'edit modal opened');
+    eq(document.getElementById('edit-text').value, '原标题', 'text prefilled');
+    eq(document.getElementById('edit-date').value, '2026-12-24', 'date prefilled');
+    eq(document.getElementById('edit-time-h').value, '', 'no time => placeholder');
+    document.getElementById('edit-text').value = '  新标题  ';
+    document.getElementById('edit-date').value = '2026-12-26';
+    document.getElementById('edit-time-h').value = '08';
+    document.getElementById('edit-time-m').value = '05';
+    document.getElementById('edit-time-s').value = '09';
+    editSelectFlag(2);
+    saveEditedTodo();
+    const t = data.todos[0];
+    eq(t.text, '新标题', 'text saved and trimmed');
+    eq(t.date, '2026-12-26', 'date saved');
+    eq(t.time, '08:05:09', 'time saved to second');
+    eq(t.flag, 2, 'flag saved');
+    ok(!overlay.classList.contains('show'), 'edit modal closed after save');
+    eq(editingTodoId, null, 'editing id cleared');
+  });
+
+  test('todo edit: clearing time and rejecting empty text/date', () => {
+    currentUser = null;
+    data = getDefaultData();
+    data.todos = [baseTodo(902, '带时间', '2026-12-24', false, 3)];
+    data.todos[0].time = '21:30:45';
+    openEditTodo(902);
+    eq(document.getElementById('edit-time-s').value, '45', 'seconds prefilled');
+    editClearTime();
+    saveEditedTodo();
+    eq(data.todos[0].time, null, 'cleared time saved as null');
+    eq(data.todos[0].flag, 3, 'existing flag kept');
+    // 空内容拒绝保存
+    openEditTodo(902);
+    document.getElementById('edit-text').value = '   ';
+    saveEditedTodo();
+    ok(document.getElementById('edit-overlay').classList.contains('show'), 'modal stays open on invalid text');
+    ok(document.getElementById('edit-error').classList.contains('show'), 'error shown');
+    eq(data.todos[0].text, '带时间', 'invalid save did not change data');
+    closeEditTodo();
+  });
+
+  test('datetime picker: supports hour:minute:second and evening shortcut', () => {
+    dpClear();
+    initDatePicker();
+    dpShortcut('evening');
+    eq(dpSelectedTime, '20:00:00', 'evening shortcut sets HH:MM:SS');
+    dpSelectedTime = null;
+    initDpTimeSelects();
+    toggleDpTimeInput();
+    ok(!!dpSelectedTime && /^\d{2}:\d{2}:\d{2}$/.test(dpSelectedTime), 'toggle opens with current time in HH:MM:SS');
+    document.getElementById('dp-time-h').value = '07';
+    document.getElementById('dp-time-m').value = '08';
+    document.getElementById('dp-time-s').value = '09';
+    onDpTimeChange();
+    eq(dpSelectedTime, '07:08:09', 'selects update time to second');
+    eq(document.getElementById('dp-time-value').textContent, '07:08:09', 'row value reflects time');
+    dpClearTime();
+    eq(dpSelectedTime, null, 'clear resets time');
+    dpClear();
+  });
+
   const summary = 'SUMMARY pass=' + (results.length - failed) + ' fail=' + failed;
   const pre = document.createElement('pre');
   pre.id = 'test-output';
