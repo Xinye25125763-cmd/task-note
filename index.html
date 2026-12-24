@@ -72,7 +72,7 @@
 <!-- Main Content -->
 <div class="main">
   <header class="topbar">
-    <div>
+    <div class="topbar-heading">
       <div class="topbar-title" id="topbar-title">仪表盘</div>
       <div class="topbar-subtitle" id="topbar-subtitle"></div>
     </div>
@@ -377,13 +377,18 @@
             <button onclick="changeHeatmapYear(1)" aria-label="下一年"><svg class="icon-svg icon-svg-sm" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></button>
           </div>
         </div>
-        <div class="heatmap-months" id="heatmap-months"></div>
-        <div class="heatmap-body">
-          <div class="heatmap-weekdays">
-            <span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span>
+        <div class="heatmap-scroll">
+          <div class="heatmap-inner">
+            <div class="heatmap-months" id="heatmap-months"></div>
+            <div class="heatmap-body">
+              <div class="heatmap-weekdays">
+                <span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span>
+              </div>
+              <div class="heatmap-grid" id="heatmap-grid"></div>
+            </div>
           </div>
-          <div class="heatmap-grid" id="heatmap-grid"></div>
         </div>
+        <div class="heatmap-scroll-hint">← 左右滑动查看全年 →</div>
         <div class="heatmap-legend">
           <span>少</span>
           <div class="heatmap-cell"></div>

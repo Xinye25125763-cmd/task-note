@@ -752,8 +752,8 @@ function renderDashboard() {
       const pct = o.krs.length ? Math.round(o.krs.reduce((s,k)=>s+k.progress,0)/o.krs.length) : 0;
       return `<div style="margin-bottom:16px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <span style="font-size:13px;font-weight:600">${escHtml(o.objective)}</span>
-          <span style="font-size:12px;font-weight:700;color:var(--primary)">${pct}%</span>
+          <span style="font-size:13px;font-weight:600;min-width:0;overflow-wrap:anywhere">${escHtml(o.objective)}</span>
+          <span style="font-size:12px;font-weight:700;color:var(--primary);flex-shrink:0;margin-left:8px">${pct}%</span>
         </div>
         <div class="okr-progress-bar" style="margin:0"><div class="okr-progress-fill" style="width:${pct}%"></div></div>
       </div>`;
@@ -2434,9 +2434,9 @@ function renderOkrs() {
         return `<div class="okr-kr">
           <div class="okr-kr-status ${st}"></div>
           <span class="okr-kr-text">${escHtml(kr.text)}</span>
-          <input type="range" min="0" max="100" value="${kr.progress}" style="width:80px" oninput="updateKrProgress(${o.id},${kr.id},this.value)">
+          <input class="okr-kr-range" type="range" min="0" max="100" value="${kr.progress}" oninput="updateKrProgress(${o.id},${kr.id},this.value)">
           <span class="okr-kr-percent">${kr.progress}%</span>
-          <button class="btn btn-sm btn-ghost" onclick="deleteKr(${o.id},${kr.id})" style="color:var(--text-tertiary);padding:2px 6px">×</button>
+          <button class="btn btn-sm btn-ghost okr-kr-del" onclick="deleteKr(${o.id},${kr.id})" style="color:var(--text-tertiary);padding:2px 6px">×</button>
         </div>`;
       }).join('')}</div>
       <div class="okr-add-kr">
@@ -3240,10 +3240,21 @@ function bindKbTagEvents() {
 // ================================================================
 //  INIT
 // ================================================================
-async function init() {
+// 顶栏日期：窄屏用紧凑写法「12月24日 周四」，桌面保留完整写法
+function renderTopbarDate() {
+  const el = document.getElementById('topbar-date');
+  if (!el) return;
   const now = new Date();
   const wd = ['日','一','二','三','四','五','六'];
-  document.getElementById('topbar-date').textContent = `${now.getFullYear()}年${now.getMonth()+1}月${now.getDate()}日 星期${wd[now.getDay()]}`;
+  const compact = window.innerWidth <= 480;
+  el.textContent = compact
+    ? `${now.getMonth()+1}月${now.getDate()}日 周${wd[now.getDay()]}`
+    : `${now.getFullYear()}年${now.getMonth()+1}月${now.getDate()}日 星期${wd[now.getDay()]}`;
+}
+
+async function init() {
+  renderTopbarDate();
+  window.addEventListener('resize', renderTopbarDate);
   initCalendar(); initHeatmap(); initDatePicker(); initKline(); updateBadge(); renderDashboard();
   bindKbTagEvents();
 
