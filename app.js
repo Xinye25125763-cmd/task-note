@@ -789,13 +789,18 @@ function renderDashboard() {
 const KLINE_DAYS = 30;
 const KLINE_MAX_DAY_MIN = 24 * 60; // 单日工时上限 24 小时
 const KLINE_COLORS = {
-  up: '#e11d48', down: '#059669', flat: '#94a3b8',
+  up: '#ef4444', upDeep: '#dc2626',
+  down: '#10b981', downDeep: '#059669',
+  flat: '#94a3b8',
   lineDay: '#6366f1', lineWeek: '#f59e0b', lineMonth: '#0ea5e9',
-  grid: '#eef2f7', axis: '#94a3b8', crosshair: '#cbd5e1', target: '#c7d2fe'
+  grid: '#eff3f8', gridBase: '#e2e8f0', axis: '#94a3b8', axisStrong: '#475569',
+  crosshair: 'rgba(100,116,139,0.55)', band: 'rgba(99,102,241,0.055)',
+  pillBg: '#1e293b', pillText: '#ffffff'
 };
 let klineMetric = 'count'; // 'count' 任务数量 | 'duration' 工作时间（小时，单日上限 24h）
 let klineHover = -1;
 let klineData = null;
+let klineTouchTimer = null;
 
 function getTodoStatsByDate() {
   const map = {};
@@ -874,7 +879,7 @@ function buildKlineData(metric = 'count', days = KLINE_DAYS, end = new Date()) {
     // 工时口径 y 轴封顶 24h，按 4h 一档取整（4/8/12/16/20/24）
     yMax = [4, 8, 12, 16, 20, 24].find(v => v >= yMax - 1e-9) || 24;
   } else {
-    yMax = Math.max(1, yMax);
+    yMax = Math.max(2, yMax);
     const step = yMax <= 4 ? 1 : yMax <= 10 ? 2 : Math.ceil(yMax / 5);
     yMax = Math.ceil(yMax / step) * step;
   }
@@ -894,6 +899,75 @@ function formatKlineValue(v, metric) {
   return (Math.round(v * 100) / 100).toString();
 }
 
+// 统一的绘图区几何（绘制与命中测试共用，避免两者 padding 不一致）
+function klineLayout(cssW, cssH, n) {
+  const compact = cssW < 520;
+  const padL = compact ? 34 : 42;
+  const padR = compact ? 10 : 16;
+  const padT = compact ? 14 : 18;
+  const padB = compact ? 24 : 26;
+  const plotW = Math.max(10, cssW - padL - padR);
+  const plotH = Math.max(10, cssH - padT - padB);
+  const slot = plotW / Math.max(1, n);
+  return {
+    compact, padL, padR, padT, padB, plotW, plotH, slot,
+    plotBottom: padT + plotH,
+    cx: i => padL + slot * (i + 0.5)
+  };
+}
+
+// 纵轴刻度：数量口径按整数等分（最多 5 档），工时口径固定 4 等分
+function klineTicks(d) {
+  let div = 4;
+  if (d.metric !== 'duration') {
+    div = [4, 5, 3, 2, 1].find(k => Math.round(d.yMax) % k === 0) || 4;
+  }
+  const out = [];
+  for (let i = 0; i <= div; i++) out.push({ val: d.yMax * i / div, major: i === 0 || i === div });
+  return out;
+}
+
+function roundRectPath(ctx, x, y, w, h, r) {
+  r = Math.max(0, Math.min(r, w / 2, h / 2));
+  if (r < 0.35) { ctx.rect(x, y, w, h); return; }
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// 单调三次样条：曲线经过每个数据点，且不会在两点之间产生越界回勾
+function monotoneLine(ctx, pts) {
+  const n = pts.length;
+  if (!n) return;
+  if (n === 1) { ctx.moveTo(pts[0].x, pts[0].y); return; }
+  if (n === 2) { ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[1].x, pts[1].y); return; }
+  const dx = [], m = [], t = new Array(n);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = (pts[i + 1].x - pts[i].x) || 1e-6;
+    m[i] = (pts[i + 1].y - pts[i].y) / dx[i];
+  }
+  t[0] = m[0]; t[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) t[i] = 0;
+    else {
+      const w1 = 2 * dx[i] + dx[i - 1], w2 = dx[i] + 2 * dx[i - 1];
+      t[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
+    }
+  }
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    ctx.bezierCurveTo(
+      pts[i].x + h, pts[i].y + t[i] * h,
+      pts[i + 1].x - h, pts[i + 1].y - t[i + 1] * h,
+      pts[i + 1].x, pts[i + 1].y
+    );
+  }
+}
+
 function drawKlineCanvas() {
   const wrap = document.getElementById('kline-chart-wrap');
   const canvas = document.getElementById('kline-canvas');
@@ -902,7 +976,7 @@ function drawKlineCanvas() {
   if (cssW < 60 || cssH < 60) return;
   const ctx = canvas.getContext && canvas.getContext('2d');
   if (!ctx) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
   const bw = Math.round(cssW * dpr), bh = Math.round(cssH * dpr);
   if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -911,112 +985,167 @@ function drawKlineCanvas() {
   const d = klineData;
   if (!d || !d.points.length || !d.hasAny) return;
 
-  const padL = 42, padR = 12, padT = 14, padB = 26;
-  const plotW = cssW - padL - padR;
-  const plotH = cssH - padT - padB;
-  const y = v => padT + plotH * (1 - v / d.yMax);
   const n = d.points.length;
-  const slot = plotW / n;
-  const cx = i => padL + slot * (i + 0.5);
-  const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+  const L = klineLayout(cssW, cssH, n);
+  const { padL, padR, padT, plotW, plotH, slot, plotBottom } = L;
+  const y = v => padT + plotH * (1 - v / d.yMax);
+  const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Helvetica Neue", sans-serif';
+  const axisSize = L.compact ? 10 : 11;
+  const axisFont = `${axisSize}px ${font}`;
+  const axisFontStrong = `600 ${axisSize}px ${font}`;
+  const hover = (klineHover >= 0 && klineHover < n) ? klineHover : -1;
+  const hoverY = hover >= 0 ? y(d.points[hover].close) : null;
+
+  // 悬浮高亮带（垫在网格与蜡烛下方）
+  if (hover >= 0) {
+    ctx.fillStyle = KLINE_COLORS.band;
+    ctx.beginPath();
+    roundRectPath(ctx, L.cx(hover) - slot / 2 + 1, padT - 2, Math.max(0, slot - 2), plotH + 4, Math.min(6, slot / 3));
+    ctx.fill();
+  }
 
   // 横向网格 + 纵轴刻度
-  ctx.font = '11px ' + font;
+  ctx.font = axisFont;
   ctx.textBaseline = 'middle';
   ctx.lineWidth = 1;
-  const ticks = 4;
-  for (let i = 0; i <= ticks; i++) {
-    const val = d.yMax * i / ticks;
-    const yy = Math.round(y(val)) + 0.5;
-    ctx.strokeStyle = i === 0 ? '#e2e8f0' : KLINE_COLORS.grid;
+  klineTicks(d).forEach(tk => {
+    const yy = Math.round(y(tk.val)) + 0.5;
+    ctx.strokeStyle = tk.major ? KLINE_COLORS.gridBase : KLINE_COLORS.grid;
     ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(cssW - padR, yy); ctx.stroke();
+    // 悬浮数值胶囊贴近该刻度时，用胶囊替代原刻度文字，避免重叠
+    if (hoverY !== null && Math.abs(y(tk.val) - hoverY) < 10) return;
     ctx.fillStyle = KLINE_COLORS.axis; ctx.textAlign = 'right';
-    ctx.fillText(formatKlineAxis(val, d.metric), padL - 6, yy);
-  }
-
-  // 横轴日期（按可用宽度抽稀，避免重叠）
-  ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = KLINE_COLORS.axis;
-  const maxLabels = Math.max(2, Math.floor(plotW / 62));
-  const every = Math.max(1, Math.ceil(n / maxLabels));
-  for (let i = 0; i < n; i++) {
-    const isLast = i === n - 1;
-    if (i % every !== 0 && !isLast) continue;
-    if (isLast && i % every !== 0 && (i % every) < every * 0.55) {
-      const prev = i - (i % every);
-      if ((i - prev) * slot < 30) continue;
-    }
-    ctx.fillText(d.points[i].label, cx(i), padT + plotH + 8);
-  }
-
-  // 蜡烛
-  const cw = Math.max(3, Math.min(14, slot * 0.58));
-  d.points.forEach((p, i) => {
-    const hasRec = d.isDur ? p.plannedMin > 0 : p.total > 0;
-    if (!hasRec) return; // 当天没有任何记录（无任务 / 无工时）时留空，不画蜡烛
-    const up = p.close > p.open, down = p.close < p.open;
-    const color = up ? KLINE_COLORS.up : down ? KLINE_COLORS.down : KLINE_COLORS.flat;
-    const x = Math.round(cx(i)) + 0.5;
-    const yHigh = y(p.high), yLow = y(p.low);
-    const bodyTop = Math.min(y(p.open), y(p.close));
-    const bodyBottom = Math.max(y(p.open), y(p.close));
-    ctx.strokeStyle = color; ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(x, yHigh); ctx.lineTo(x, bodyTop);
-    ctx.moveTo(x, bodyBottom); ctx.lineTo(x, yLow);
-    ctx.stroke();
-    ctx.fillStyle = color;
-    if (up || down) {
-      ctx.fillRect(x - 0.5 - cw / 2, bodyTop, cw, Math.max(1.5, bodyBottom - bodyTop));
-    } else {
-      ctx.fillRect(x - 0.5 - cw / 2, bodyTop - 0.75, cw, 1.5);
-    }
+    ctx.fillText(formatKlineAxis(tk.val, d.metric), padL - 8, yy + (tk.val === d.yMax ? 1 : 0));
   });
 
-  // 日 / 周 / 月三条线
-  const drawLine = (key, color) => {
-    ctx.beginPath();
-    d.points.forEach((p, i) => {
-      const px = cx(i), py = y(p[key]);
-      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-    });
-    ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    ctx.stroke();
-  };
-  drawLine('lineMonth', KLINE_COLORS.lineMonth);
-  drawLine('lineWeek', KLINE_COLORS.lineWeek);
-  drawLine('lineDay', KLINE_COLORS.lineDay);
+  // 横轴日期：从最新一天倒推等距抽稀，「今天」始终带标签并加粗
+  ctx.textBaseline = 'top';
+  const minGap = L.compact ? 56 : 68;
+  const maxLabels = Math.max(2, Math.floor(plotW / minGap));
+  const labelStep = Math.max(1, Math.ceil(n / maxLabels));
+  for (let i = n - 1; i >= 0; i -= labelStep) {
+    // 悬浮日期改由底部胶囊显示，胶囊附近（含相邻）的刻度文字一并让位
+    if (hover >= 0 && Math.abs(L.cx(i) - L.cx(hover)) < 38) continue;
+    const isLast = i === n - 1;
+    const text = d.points[i].label;
+    ctx.font = isLast ? axisFontStrong : axisFont;
+    ctx.fillStyle = isLast ? KLINE_COLORS.axisStrong : KLINE_COLORS.axis;
+    ctx.textAlign = 'center';
+    const tw = ctx.measureText(text).width;
+    let tx = L.cx(i);
+    tx = Math.max(2 + tw / 2, Math.min(tx, cssW - 2 - tw / 2));
+    ctx.fillText(text, tx, plotBottom + 7);
+  }
 
-  // 悬浮十字线
-  if (klineHover >= 0 && klineHover < n) {
-    const x = Math.round(cx(klineHover)) + 0.5;
-    ctx.strokeStyle = KLINE_COLORS.crosshair; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
-    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
-    ctx.setLineDash([]);
+  // 蜡烛：影线一根到底（圆头），实体圆角 + 纵向渐变；十字星画成细横线
+  const bodyW = Math.max(2.6, Math.min(L.compact ? 10 : 14, slot * 0.62));
+  ctx.lineCap = 'round';
+  for (let i = 0; i < n; i++) {
+    const p = d.points[i];
+    const hasRec = d.isDur ? p.plannedMin > 0 : p.total > 0;
+    if (!hasRec) continue; // 当天没有任何记录（无任务 / 无工时）时留空，不画蜡烛
+    const up = p.close > p.open, down = p.close < p.open;
+    const base = up ? KLINE_COLORS.up : down ? KLINE_COLORS.down : KLINE_COLORS.flat;
+    const deep = up ? KLINE_COLORS.upDeep : down ? KLINE_COLORS.downDeep : KLINE_COLORS.flat;
+    const x = Math.round(L.cx(i)) + 0.5;
+    const yTop = y(Math.max(p.open, p.close));
+    const yBot = y(Math.min(p.open, p.close));
+
+    ctx.strokeStyle = base;
+    ctx.lineWidth = L.compact ? 1.2 : 1.4;
+    ctx.beginPath(); ctx.moveTo(x, y(p.high)); ctx.lineTo(x, y(p.low)); ctx.stroke();
+
+    const bx = Math.round((L.cx(i) - bodyW / 2) * 2) / 2;
+    if (!up && !down) {
+      ctx.fillStyle = base;
+      ctx.beginPath(); roundRectPath(ctx, bx, (yTop + yBot) / 2 - 0.9, bodyW, 1.8, 0.9); ctx.fill();
+    } else {
+      const bh = Math.max(1.6, yBot - yTop);
+      const grad = ctx.createLinearGradient(0, yTop, 0, yTop + bh);
+      grad.addColorStop(0, base); grad.addColorStop(1, deep);
+      ctx.fillStyle = grad;
+      ctx.beginPath(); roundRectPath(ctx, bx, yTop, bodyW, bh, Math.min(1.6, bodyW / 3)); ctx.fill();
+    }
+  }
+
+  // 日 / 周 / 月三条线（平滑样条，细线叠在蜡烛上方）
+  const lineDefs = [
+    { key: 'lineMonth', color: KLINE_COLORS.lineMonth, w: 1.4 },
+    { key: 'lineWeek', color: KLINE_COLORS.lineWeek, w: 1.4 },
+    { key: 'lineDay', color: KLINE_COLORS.lineDay, w: 1.7 }
+  ];
+  lineDefs.forEach(def => {
+    const pts = d.points.map((p, i) => ({ x: L.cx(i), y: y(p[def.key]) }));
+    ctx.beginPath(); monotoneLine(ctx, pts);
+    ctx.strokeStyle = def.color; ctx.lineWidth = def.w;
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.stroke();
+  });
+
+  // 悬浮十字线 + 数值/日期胶囊标签 + 三条线取值圆点
+  if (hover >= 0) {
+    const p = d.points[hover];
+    const hx = Math.round(L.cx(hover)) + 0.5;
+    const hy = Math.round(y(p.close)) + 0.5;
+
+    ctx.save();
+    ctx.strokeStyle = KLINE_COLORS.crosshair; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(hx, padT); ctx.lineTo(hx, plotBottom);
+    ctx.moveTo(padL, hy); ctx.lineTo(cssW - padR, hy);
+    ctx.stroke();
+    ctx.restore();
+
+    lineDefs.forEach(def => {
+      const px = L.cx(hover), py = y(p[def.key]);
+      ctx.beginPath(); ctx.arc(px, py, 4.2, 0, Math.PI * 2); ctx.fillStyle = '#ffffff'; ctx.fill();
+      ctx.beginPath(); ctx.arc(px, py, 2.6, 0, Math.PI * 2); ctx.fillStyle = def.color; ctx.fill();
+    });
+
+    const pill = (text, centerX, topY, bg, color) => {
+      ctx.font = `600 10px ${font}`;
+      const w = Math.ceil(ctx.measureText(text).width) + 10, h = 17;
+      const px = Math.max(2, Math.min(centerX - w / 2, cssW - w - 2));
+      const py = Math.max(2, Math.min(topY, cssH - h - 2));
+      ctx.beginPath(); roundRectPath(ctx, px, py, w, h, 5); ctx.fillStyle = bg; ctx.fill();
+      ctx.fillStyle = color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(text, px + w / 2, py + h / 2 + 0.5);
+      return w;
+    };
+    // 左侧纵轴数值标签（贴住绘图区左缘）
+    ctx.font = `600 10px ${font}`;
+    const valTxt = formatKlineValue(p.close, d.metric);
+    const vw = Math.ceil(ctx.measureText(valTxt).width) + 10;
+    const vColor = p.close > p.open ? KLINE_COLORS.up : p.close < p.open ? KLINE_COLORS.down : KLINE_COLORS.flat;
+    pill(valTxt, Math.max(2 + vw / 2, padL - 6 - vw / 2), hy - 8.5, vColor, '#ffffff');
+    // 底部日期标签
+    pill(p.label, L.cx(hover), plotBottom + 5, KLINE_COLORS.pillBg, KLINE_COLORS.pillText);
   }
 }
 
 function hideKlineTooltip() {
-  klineHover = -1;
   const tip = document.getElementById('kline-tooltip');
   if (tip) tip.classList.remove('show');
+  if (klineHover === -1) return;
+  klineHover = -1;
   drawKlineCanvas();
 }
 
 function handleKlineMove(e) {
   if (!klineData || !klineData.hasAny) return;
-  const wrap = document.getElementById('kline-chart-wrap');
   const canvas = document.getElementById('kline-canvas');
   const tip = document.getElementById('kline-tooltip');
-  if (!wrap || !canvas || !tip) return;
+  if (!canvas || !tip) return;
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
-  const padL = 42, padR = 12;
-  const x = e.clientX - rect.left;
-  const plotW = rect.width - padL - padR;
-  if (x < padL || x > rect.width - padR || plotW <= 0) { hideKlineTooltip(); return; }
   const d = klineData;
   const n = d.points.length;
-  const idx = Math.max(0, Math.min(n - 1, Math.floor((x - padL) / (plotW / n))));
+  const L = klineLayout(rect.width, rect.height, n);
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  if (x < L.padL || x > rect.width - L.padR || y < 0 || y > rect.height) { hideKlineTooltip(); return; }
+  const idx = Math.max(0, Math.min(n - 1, Math.floor((x - L.padL) / L.slot)));
+  if (klineHover === idx && tip.classList.contains('show')) return;
   klineHover = idx;
   drawKlineCanvas();
 
@@ -1047,10 +1176,10 @@ function handleKlineMove(e) {
     `</div>`;
   tip.classList.add('show');
   const tw = tip.offsetWidth, th = tip.offsetHeight;
-  let left = x + 16;
-  if (left + tw > rect.width - 4) left = x - tw - 16;
+  let left = x + 18;
+  if (left + tw > rect.width - 4) left = x - tw - 18;
   left = Math.max(4, Math.min(left, rect.width - tw - 4));
-  let top = (e.clientY - rect.top) - th / 2;
+  let top = (y) - th / 2;
   top = Math.max(4, Math.min(top, rect.height - th - 4));
   tip.style.left = Math.round(left) + 'px';
   tip.style.top = Math.round(top) + 'px';
@@ -1081,6 +1210,7 @@ function renderKline() {
   });
   klineData = buildKlineData(klineMetric, KLINE_DAYS);
   klineHover = -1;
+  if (klineTouchTimer) { clearTimeout(klineTouchTimer); klineTouchTimer = null; }
   const tip = document.getElementById('kline-tooltip');
   if (tip) tip.classList.remove('show');
   setKlineEmptyContent(klineData.metric);
@@ -1112,11 +1242,24 @@ function initKline() {
   const wrap = document.getElementById('kline-chart-wrap');
   const canvas = document.getElementById('kline-canvas');
   if (!wrap || !canvas) return;
+  const cancelTouchTimer = () => { if (klineTouchTimer) { clearTimeout(klineTouchTimer); klineTouchTimer = null; } };
   canvas.addEventListener('mousemove', handleKlineMove);
   canvas.addEventListener('mouseleave', hideKlineTooltip);
-  canvas.addEventListener('touchstart', e => { if (e.touches[0]) handleKlineMove({ clientX: e.touches[0].clientX, clientY: e.touches[0].clientY }); }, { passive: true });
-  canvas.addEventListener('touchmove', e => { if (e.touches[0]) handleKlineMove({ clientX: e.touches[0].clientX, clientY: e.touches[0].clientY }); }, { passive: true });
-  canvas.addEventListener('touchend', hideKlineTooltip);
+  canvas.addEventListener('touchstart', e => {
+    cancelTouchTimer();
+    if (e.touches[0]) handleKlineMove({ clientX: e.touches[0].clientX, clientY: e.touches[0].clientY });
+  }, { passive: true });
+  canvas.addEventListener('touchmove', e => {
+    cancelTouchTimer();
+    if (e.touches[0]) handleKlineMove({ clientX: e.touches[0].clientX, clientY: e.touches[0].clientY });
+  }, { passive: true });
+  const scheduleTouchHide = () => {
+    // 手机上松手后保留提示 3 秒，方便读数
+    cancelTouchTimer();
+    klineTouchTimer = setTimeout(() => { klineTouchTimer = null; hideKlineTooltip(); }, 3200);
+  };
+  canvas.addEventListener('touchend', scheduleTouchHide);
+  canvas.addEventListener('touchcancel', scheduleTouchHide);
   if (typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(() => { if (klineData) drawKlineCanvas(); });
     ro.observe(wrap);
